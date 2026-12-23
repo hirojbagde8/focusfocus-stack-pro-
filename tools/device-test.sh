@@ -31,7 +31,7 @@ for round in 1 2 3 4 5; do
   found=
   for _ in $(seq 40); do
     sleep 3
-    if adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 && adb shell cat /sdcard/ui.xml | grep -q "Stack again"; then found=1; break; fi
+    if adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 && adb shell cat /sdcard/ui.xml | grep -q "Restack"; then found=1; break; fi
   done
   adb exec-out screencap -p > test-output/release_build.png
   if [ -z "$found" ] || [ -n "$(adb logcat -b crash -d | grep "$PKG")" ]; then

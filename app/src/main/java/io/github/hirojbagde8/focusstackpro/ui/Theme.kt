@@ -135,7 +135,7 @@ fun PillButton(
             .background(if (filled && enabled) Ink.Accent else Ink.Raised)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .defaultMinSize(minHeight = 48.dp)
-            .padding(horizontal = 18.dp),
+            .padding(horizontal = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {

@@ -6,6 +6,10 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.provider.MediaStore
 import android.view.TextureView
@@ -18,6 +22,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -45,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -66,10 +72,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -269,7 +274,7 @@ private fun TopBar(
             model.camera.peaking.update { it.copy(enabled = !it.enabled) }
         }
         IconButton(Icons.Loupe, "Magnify", active = loupe, onClick = onLoupe)
-        IconButton(Icons.Grid, "Grid", active = ui.grid) { model.toggleGrid() }
+        IconButton(Icons.Grid, "Grid and level", active = ui.grid) { model.toggleGrid() }
         IconButton(Icons.More, "More settings", enabled = enabled, onClick = onMore)
     }
 }
@@ -375,6 +380,11 @@ private fun OptionsPanel(model: AppViewModel, ui: BracketUi, pro: ProSettings, o
         }
         Text("The smaller size is usually cleanest. Large sizes need bright light and stack slowly.", style = Type.Small)
     }
+    Text("After the last frame", style = Type.Body)
+    Segments(listOf("Stack at once", "Choose anchor first"), if (ui.chooseAnchor) 1 else 0) { model.setChooseAnchor(it == 1) }
+    Text("Stripes where the picture burns out to white", style = Type.Body)
+    val peaking by model.camera.peaking.collectAsStateWithLifecycle()
+    Segments(listOf("Off", "On"), if (peaking.zebra) 1 else 0) { model.setZebra(it == 1) }
     Text("Tripod: pause before each frame", style = Type.Body)
     Segments(AppViewModel.SETTLE.map { "${it / 1000f} s" }, AppViewModel.SETTLE.indexOf(ui.settleMs)) { model.setSettle(AppViewModel.SETTLE[it]) }
     PillButton("Copy camera report", Modifier.fillMaxWidth()) {
@@ -463,8 +473,7 @@ private fun Viewfinder(model: AppViewModel, ui: BracketUi, loupe: Boolean, modif
     var target by remember { mutableStateOf<Offset?>(null) }
     var centre by remember { mutableStateOf(Offset(0.5f, 0.5f)) }
     var taps by remember { mutableIntStateOf(0) }
-    val zoom by animateFloatAsState(if (loupe) 3f else 1f, label = "loupe")
-    val magnified by rememberUpdatedState(loupe)
+    var live by remember { mutableStateOf<TextureView?>(null) }
 
     LaunchedEffect(taps) {
         if (taps > 0) {
@@ -473,18 +482,11 @@ private fun Viewfinder(model: AppViewModel, ui: BracketUi, loupe: Boolean, modif
         }
     }
     Box(modifier.background(Color.Black)) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = zoom
-                    scaleY = zoom
-                    transformOrigin = TransformOrigin(centre.x, centre.y)
-                },
-        ) {
+        Box(Modifier.fillMaxSize()) {
             AndroidView(
                 factory = { context ->
                     TextureView(context).apply {
+                        live = this
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) = model.onSurface(s)
                             override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) = Unit
@@ -515,13 +517,10 @@ private fun Viewfinder(model: AppViewModel, ui: BracketUi, loupe: Boolean, modif
                 .semantics { contentDescription = "Viewfinder. Tap to focus." }
                 .pointerInput(Unit) {
                     detectTapGestures { at ->
-                        val shown = Offset(at.x / size.width, at.y / size.height)
-                        // Undo the magnifier so the tap lands on the same spot of the scene.
-                        val scene = if (magnified) centre + (shown - centre) / 3f else shown
-                        if (!magnified) centre = scene
+                        centre = Offset(at.x / size.width, at.y / size.height)
                         target = at
                         taps++
-                        model.focusAt(scene.x, scene.y)
+                        model.focusAt(centre.x, centre.y)
                     }
                 }
                 .pointerInput(Unit) {
@@ -542,6 +541,11 @@ private fun Viewfinder(model: AppViewModel, ui: BracketUi, loupe: Boolean, modif
             }
         }
         Histogram(frame, Modifier.align(Alignment.TopStart).padding(10.dp))
+        if (ui.grid) Level(Modifier.fillMaxSize())
+        val view = live
+        if (loupe && view != null && ready) {
+            Loupe(view, centre, { centre = it }, Modifier.align(Alignment.TopEnd).padding(10.dp))
+        }
         error?.let {
             Text(
                 it, Modifier.align(Alignment.Center).padding(32.dp).clip(RoundedCornerShape(14.dp))
@@ -551,6 +555,90 @@ private fun Viewfinder(model: AppViewModel, ui: BracketUi, loupe: Boolean, modif
         }
         if (!ready && error == null) {
             Text("Starting camera", Modifier.align(Alignment.Center), style = Type.Small)
+        }
+    }
+}
+
+/** A magnified inset of the area around [centre]. Drag inside it to look around without refocusing. */
+@Composable
+private fun Loupe(view: TextureView, centre: Offset, onMove: (Offset) -> Unit, modifier: Modifier) {
+    var image by remember { mutableStateOf<ImageBitmap?>(null) }
+    val at by rememberUpdatedState(centre)
+    val move by rememberUpdatedState(onMove)
+    LaunchedEffect(view) {
+        val buffers = arrayOfNulls<android.graphics.Bitmap>(3)
+        var i = 0
+        while (true) {
+            if (view.isAvailable && view.width > 0) {
+                i = (i + 1) % buffers.size
+                val b = buffers[i]?.takeIf { it.width == view.width && it.height == view.height }
+                    ?: android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888).also { buffers[i] = it }
+                view.getBitmap(b)
+                image = b.asImageBitmap()
+            }
+            delay(70)
+        }
+    }
+    Canvas(
+        modifier.size(136.dp).clip(RoundedCornerShape(18.dp)).background(Color.Black).border(1.5.dp, Ink.Accent, RoundedCornerShape(18.dp))
+            .semantics { contentDescription = "Magnifier. Drag to look around." }
+            .pointerInput(Unit) {
+                detectDragGestures { change, drag ->
+                    change.consume()
+                    val shown = image ?: return@detectDragGestures
+                    move(Offset((at.x - drag.x / LOUPE / shown.width).coerceIn(0f, 1f), (at.y - drag.y / LOUPE / shown.height).coerceIn(0f, 1f)))
+                }
+            },
+    ) {
+        val shown = image ?: return@Canvas
+        val part = (size.width / LOUPE).roundToInt()
+        val x = (at.x * shown.width - part / 2f).roundToInt().coerceIn(0, max(0, shown.width - part))
+        val y = (at.y * shown.height - part / 2f).roundToInt().coerceIn(0, max(0, shown.height - part))
+        drawImage(shown, IntOffset(x, y), IntSize(part, part), IntOffset.Zero, IntSize(size.width.roundToInt(), size.height.roundToInt()), filterQuality = FilterQuality.Medium)
+        val mid = Offset(size.width / 2, size.height / 2)
+        val arm = 7.dp.toPx()
+        drawLine(Ink.Accent, mid - Offset(arm, 0f), mid + Offset(arm, 0f), 1.dp.toPx())
+        drawLine(Ink.Accent, mid - Offset(0f, arm), mid + Offset(0f, arm), 1.dp.toPx())
+    }
+}
+
+private const val LOUPE = 4f
+
+/** Shows whether the phone is straight: a horizon when it is upright, a bubble when it looks down. */
+@Composable
+private fun Level(modifier: Modifier) {
+    val context = LocalContext.current
+    var gravity by remember { mutableStateOf(Offset.Zero to 0f) }
+    DisposableEffect(context) {
+        val sensors = context.getSystemService(SensorManager::class.java)
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(e: SensorEvent) { gravity = Offset(e.values[0], e.values[1]) to e.values[2] }
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        val sensor = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (sensor != null) sensors.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+        onDispose { sensors.unregisterListener(listener) }
+    }
+    Canvas(modifier) {
+        val (flat, up) = gravity
+        val mid = Offset(size.width / 2, size.height / 2)
+        if (flat == Offset.Zero && up == 0f) return@Canvas
+        if (abs(up) > 7.5f) {  // looking down at the subject, or up from below
+            val bubble = mid + Offset(flat.x, -flat.y) * 14.dp.toPx()
+            val level = flat.getDistance() < 0.2f
+            drawCircle(Ink.Text.copy(alpha = 0.7f), 14.dp.toPx(), mid, style = Stroke(1.5.dp.toPx()))
+            drawCircle(if (level) Ink.Peak else Ink.Accent, 6.dp.toPx(), bubble)
+        } else {
+            var lean = Math.toDegrees(kotlin.math.atan2(flat.x.toDouble(), flat.y.toDouble())).toFloat()
+            lean -= (lean / 90).roundToInt() * 90
+            val level = abs(lean) < 0.7f
+            rotate(lean, mid) {
+                val arm = 56.dp.toPx()
+                val gap = 12.dp.toPx()
+                val colour = if (level) Ink.Peak else Ink.Accent
+                drawLine(colour, mid - Offset(arm, 0f), mid - Offset(gap, 0f), 2.dp.toPx())
+                drawLine(colour, mid + Offset(gap, 0f), mid + Offset(arm, 0f), 2.dp.toPx())
+            }
         }
     }
 }
@@ -651,7 +739,7 @@ private fun FocusRail(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val auto = ui.chosenRange == null
-            RangeButton("Set near", if (auto) "Auto" else Optics.distance(lens, ui.range.near), Ink.Near, enabled) { model.setNear(here) }
+            RangeButton("Set near", if (auto) "Auto" else Optics.position(lens, ui.range.near), nearText(lens, ui.range.near, auto), Ink.Near, enabled) { model.setNear(here) }
             Row(
                 Modifier.clip(RoundedCornerShape(12.dp))
                     .clickable(enabled = enabled, role = Role.Button) { if (auto) model.scanRange() else model.automaticRange() }
@@ -661,25 +749,30 @@ private fun FocusRail(
                 Icon(Icons.Scan, null, Modifier.size(18.dp), tint = Ink.Accent)
                 Text(if (auto) "Measure now" else "Back to auto", style = Type.Value, color = Ink.Accent)
             }
-            RangeButton("Set far", if (auto) "Auto" else Optics.distance(lens, ui.range.far), Color(0xFFD98BCB), enabled) { model.setFar(here) }
+            RangeButton("Set far", if (auto) "Auto" else Optics.position(lens, ui.range.far), nearText(lens, ui.range.far, auto), Color(0xFFD98BCB), enabled) { model.setFar(here) }
         }
     }
 }
 
 @Composable
-private fun RangeButton(title: String, value: String, colour: Color, enabled: Boolean, onClick: () -> Unit) = Column(
+private fun RangeButton(title: String, value: String, distance: String?, colour: Color, enabled: Boolean, onClick: () -> Unit) = Column(
     Modifier.widthIn(min = 84.dp).clip(RoundedCornerShape(12.dp))
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .padding(horizontal = 8.dp, vertical = 6.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
 ) {
     Text(title, style = Type.Small, color = colour)
-    Text(value, style = Type.Value)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Text(value, style = Type.Value)
+        if (distance != null) Text(distance, style = Type.Small)
+    }
 }
+
+private fun nearText(lens: Lens, dioptres: Float, auto: Boolean) = if (auto || !lens.calibrated) null else Optics.distance(lens, dioptres)
 
 // ---------------------------------------------------------------------- pro controls
 
-private const val FOCUS_STEPS = 300
+private const val FOCUS_STEPS = 200
 
 @Composable
 private fun ControlDial(
@@ -720,7 +813,7 @@ private fun ControlDial(
             Control.Focus -> Dial(
                 "Focus distance", FOCUS_STEPS + 1,
                 ((1 - (pro.focus ?: readout.focus ?: 0f) / lens.closest) * FOCUS_STEPS).roundToInt().coerceIn(0, FOCUS_STEPS),
-                { Optics.distance(lens, lens.closest * (1 - it / FOCUS_STEPS.toFloat())) }, 12, dial, tick = 7f,
+                { Optics.position(lens, lens.closest * (1 - it / FOCUS_STEPS.toFloat())) }, 10, dial, tick = 8f,
             ) { step -> set { it.copy(focus = lens.closest * (1 - step / FOCUS_STEPS.toFloat())) } }
 
             Control.Iso -> Dial(
@@ -766,7 +859,7 @@ private fun ControlChips(
 ) = Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
     for (control in Control.entries) {
         val value = when (control) {
-            Control.Focus -> if (lens.manualFocus) Optics.distance(lens, pro.focus ?: readout.focus ?: 0f) else "Fixed"
+            Control.Focus -> if (lens.manualFocus) Optics.position(lens, pro.focus ?: readout.focus ?: 0f) else "Fixed"
             Control.Iso -> (pro.iso ?: readout.iso)?.toString() ?: "Auto"
             Control.Shutter -> (pro.shutterNs ?: readout.shutterNs)?.let(Optics::shutter) ?: "Auto"
             Control.White -> pro.kelvin?.let { "${it}K" } ?: "Auto"

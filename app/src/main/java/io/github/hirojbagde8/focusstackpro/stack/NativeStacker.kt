@@ -16,7 +16,7 @@ internal object NativeStacker {
 
     @JvmStatic external fun create(
         frames: Int, width: Int, height: Int, method: Int, radius: Int, smoothing: Int,
-        align: Boolean, matchExposure: Boolean,
+        align: Boolean, anchor: Int, matchExposure: Boolean,
     ): Long
 
     @JvmStatic external fun destroy(handle: Long)
@@ -32,7 +32,10 @@ internal object NativeStacker {
         handle: Long, bitmap: Bitmap, rotation: Int,
         light: Float, sharpness: Float, clarity: Float, colour: Float, noise: Float,
     )
-    @JvmStatic external fun renderDepth(handle: Long, bitmap: Bitmap, rotation: Int)
+    @JvmStatic external fun renderDepth(handle: Long, bitmap: Bitmap, rotation: Int, grey: Boolean)
+    @JvmStatic external fun loadBrush(handle: Long, index: Int, frame: Bitmap)
+    @JvmStatic external fun paint(handle: Long, points: FloatArray, radius: Float, rotation: Int)
+    @JvmStatic external fun undoPaint(handle: Long): Boolean
     @JvmStatic external fun renderFrame(handle: Long, index: Int, frame: Bitmap, out: Bitmap, rotation: Int)
 
     @JvmStatic external fun toNv21(
@@ -42,6 +45,6 @@ internal object NativeStacker {
 
     @JvmStatic external fun analysePreview(
         luma: ByteBuffer, width: Int, height: Int, stride: Int, rotation: Int, mirror: Boolean,
-        threshold: Int, colour: Int, overlay: Bitmap?, histogram: IntArray, tiles: FloatArray,
+        threshold: Int, colour: Int, zebra: Boolean, overlay: Bitmap?, histogram: IntArray, tiles: FloatArray,
     )
 }

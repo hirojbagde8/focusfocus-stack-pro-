@@ -89,7 +89,8 @@ int main(int argc, char** argv) {
     st.render(out.data(), size_t(c.w) * 4, 0, finish);
     save(argv[6], out, c.w, c.h);
     std::vector<uint8_t> dep(size_t(c.w / 2) * (c.h / 2) * 4);
-    st.renderDepth(dep.data(), size_t(c.w / 2) * 4, 0);
+    if (getenv("GREY")) st.renderDepthGrey(dep.data(), size_t(c.w / 2) * 4, 0);
+    else st.renderDepth(dep.data(), size_t(c.w / 2) * 4, 0);
     save(argv[7], dep, c.w / 2, c.h / 2);
     FILE* f = fopen(argv[8], "w");
     fprintf(f, "%d %d %d %d %d\n", st.referenceFrame(), c.x, c.y, c.w, c.h);

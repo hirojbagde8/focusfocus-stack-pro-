@@ -27,7 +27,13 @@ data class Stack(
     val frames: List<File>,
 ) {
     val id: String get() = dir.name
+    /** The merged picture before any editing. */
     val result: File get() = File(dir, "result.jpg")
+    val edited: File get() = File(dir, "edited.jpg")
+    val editFile: File get() = File(dir, "edit.json")
+    val depth: File get() = File(dir, "depth.png")
+    /** The picture to show and share: the edited one if there is one. */
+    val picture: File get() = if (edited.exists()) edited else result
     val megabytes: Long get() = dir.listFiles().orEmpty().sumOf { it.length() } / 1_000_000
     val title: String get() = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(Date(createdAt))
 }
@@ -169,11 +175,27 @@ class StackStore(private val context: Context) {
         time?.let { "$it.${fraction.padEnd(6, '0')}" }
     }.getOrNull()
 
-    suspend fun saveResult(stack: Stack, bitmap: Bitmap) = withContext(Dispatchers.IO) {
-        val temp = File(stack.dir, "result.tmp")
+    suspend fun saveResult(stack: Stack, bitmap: Bitmap) = saveJpeg(stack, bitmap, stack.result)
+
+    /** Stores an edited picture with its settings, or removes both when [settings] is null. */
+    suspend fun saveEdited(stack: Stack, bitmap: Bitmap?, settings: String?) {
+        if (bitmap == null || settings == null) {
+            withContext(Dispatchers.IO) { stack.edited.delete(); stack.editFile.delete() }
+        } else {
+            saveJpeg(stack, bitmap, stack.edited)
+            withContext(Dispatchers.IO) { stack.editFile.writeText(settings) }
+        }
+    }
+
+    suspend fun saveDepth(stack: Stack, grey: Bitmap) = withContext(Dispatchers.IO) {
+        stack.depth.outputStream().use { grey.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private suspend fun saveJpeg(stack: Stack, bitmap: Bitmap, target: File) = withContext(Dispatchers.IO) {
+        val temp = File(stack.dir, "${target.name}.tmp")
         temp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 100, it) }
         copyExif(stack, temp)
-        temp.renameTo(stack.result)
+        temp.renameTo(target)
     }
 
     private fun copyExif(stack: Stack, target: File) = runCatching {
@@ -188,7 +210,7 @@ class StackStore(private val context: Context) {
 
     /** Puts a finished picture in the phone's gallery and returns its address there. */
     suspend fun exportJpeg(stack: Stack): Uri = export("stack_${stack.id}.jpg", "image/jpeg") { out ->
-        stack.result.inputStream().use { it.copyTo(out) }
+        stack.picture.inputStream().use { it.copyTo(out) }
     }
 
     suspend fun exportPng(stack: Stack, bitmap: Bitmap): Uri = export("stack_${stack.id}.png", "image/png") { out ->

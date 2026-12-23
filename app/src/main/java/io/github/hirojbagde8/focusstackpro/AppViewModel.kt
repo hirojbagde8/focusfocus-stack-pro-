@@ -21,12 +21,16 @@ import io.github.hirojbagde8.focusstackpro.camera.Lens
 import io.github.hirojbagde8.focusstackpro.camera.Optics
 import io.github.hirojbagde8.focusstackpro.camera.Setup
 import io.github.hirojbagde8.focusstackpro.camera.Shooting
+import io.github.hirojbagde8.focusstackpro.edit.Edit
+import io.github.hirojbagde8.focusstackpro.edit.EditRenderer
+import io.github.hirojbagde8.focusstackpro.edit.Editor
 import io.github.hirojbagde8.focusstackpro.stack.Finish
 import io.github.hirojbagde8.focusstackpro.stack.Stack
 import io.github.hirojbagde8.focusstackpro.stack.StackEngine
 import io.github.hirojbagde8.focusstackpro.stack.StackOptions
 import io.github.hirojbagde8.focusstackpro.stack.StackProgress
 import io.github.hirojbagde8.focusstackpro.stack.StackStore
+import io.github.hirojbagde8.focusstackpro.ui.loadThumbnail
 import java.io.File
 import kotlin.math.max
 import kotlinx.coroutines.CancellationException
@@ -43,6 +47,7 @@ sealed interface Screen {
     data object Camera : Screen
     data object Library : Screen
     data class Result(val stackId: String) : Screen
+    data object Edit : Screen
 }
 
 data class BracketUi(
@@ -58,6 +63,8 @@ data class BracketUi(
     val timerSeconds: Int = 0,
     val settleMs: Int = 150,
     val grid: Boolean = false,
+    /** Stops after the capture so the anchor frame can be picked before stacking. */
+    val chooseAnchor: Boolean = false,
     val capture: CaptureUi? = null,
     val scan: Float? = null,
     val importing: String? = null,
@@ -75,24 +82,31 @@ data class PhoneCameraUi(
 
 data class CaptureUi(val countdown: Int, val taken: Int, val total: Int)
 
-enum class ResultView { Stacked, Single, Depth }
+enum class ResultView { Edited, Stacked, Single, Depth, Frame }
 
 data class ResultUi(
     val stack: Stack,
     val options: StackOptions = StackOptions(),
-    val finish: Finish = Finish(),
+    /** Balances light, colour and sharpness of the merged picture. Off shows the merged pixels as they are. */
+    val polish: Boolean = true,
     val excluded: Set<Int> = emptySet(),
     /** Settings the picture on screen was made with; null when it was loaded from disk. */
     val builtWith: Pair<StackOptions, Set<Int>>? = null,
     val progress: StackProgress? = null,
     val view: ResultView = ResultView.Stacked,
+    val edited: Bitmap? = null,
     val stacked: Bitmap? = null,
     val single: Bitmap? = null,
     val depth: Bitmap? = null,
+    /** One frame, shown large while choosing the anchor. */
+    val frame: Bitmap? = null,
+    val frameIndex: Int = -1,
     val error: String? = null,
     val leftOut: List<Int> = emptyList(),
     val saving: Boolean = false,
 ) {
+    val finish: Finish get() = if (polish) Finish() else Finish.Plain
+    val final: Bitmap? get() = edited ?: stacked
     val needsRestack: Boolean get() = progress == null && builtWith != null && builtWith != (options to excluded)
 }
 
@@ -111,6 +125,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             timerSeconds = prefs.getInt("timer", 0),
             settleMs = prefs.getInt("settle", 150),
             grid = prefs.getBoolean("grid", false),
+            chooseAnchor = prefs.getBoolean("chooseAnchor", false),
         ),
     )
     val result = MutableStateFlow<ResultUi?>(null)
@@ -134,6 +149,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         camera.settings.update { it.copy(natural = prefs.getBoolean("natural", true)) }
+        camera.peaking.update { it.copy(zebra = prefs.getBoolean("zebra", false)) }
         viewModelScope.launch(Dispatchers.IO) {
             store.removeUnfinished()
             library.value = store.list()
@@ -239,6 +255,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         bracket.update { it.copy(settleMs = ms) }
     }
 
+    fun setChooseAnchor(choose: Boolean) {
+        prefs.edit { putBoolean("chooseAnchor", choose) }
+        bracket.update { it.copy(chooseAnchor = choose) }
+    }
+
+    fun setZebra(on: Boolean) {
+        prefs.edit { putBoolean("zebra", on) }
+        camera.peaking.update { it.copy(zebra = on) }
+    }
+
     fun toggleGrid() = bracket.update {
         prefs.edit { putBoolean("grid", !it.grid) }
         it.copy(grid = !it.grid)
@@ -337,7 +363,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 bracket.update { it.copy(capture = null) }
                 if (saved == null) withContext(NonCancellable + Dispatchers.IO) { dir.deleteRecursively() }
             }
-            saved?.let { refreshLibrary(); open(it) }
+            saved?.let { refreshLibrary(); open(it, stackNow = !ui.chooseAnchor) }
         }
     }
 
@@ -420,7 +446,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val done = store.import(uris) { n -> bracket.update { it.copy(importing = "Copying $n of ${uris.size}") } }
                 if (done.skipped > 0) message.value = "Left out ${done.skipped} pictures of a different size"
                 refreshLibrary()
-                open(done.stack)
+                open(done.stack, stackNow = !bracket.value.chooseAnchor)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -457,23 +483,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ results
 
-    fun open(stack: Stack) {
+    fun open(stack: Stack, stackNow: Boolean = true) {
         leaveResult()
         result.value = ResultUi(stack)
         screen.value = Screen.Result(stack.id)
         if (stack.result.exists()) {
             viewModelScope.launch {
-                val picture = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(stack.result.path) }
-                update(stack) { if (it.stacked == null) it.copy(stacked = picture) else it }
+                val (stacked, edited) = withContext(Dispatchers.IO) {
+                    BitmapFactory.decodeFile(stack.result.path) to
+                        stack.edited.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+                }
+                update(stack) {
+                    if (it.stacked != null) it
+                    else it.copy(stacked = stacked, edited = edited, view = if (edited != null) ResultView.Edited else ResultView.Stacked)
+                }
             }
-        } else {
+        } else if (stackNow) {
             restack()
+        } else {
+            showFrame(stack.frames.size / 2)
         }
+    }
+
+    /** Shows one frame large, as it came from the camera. */
+    fun showFrame(index: Int) {
+        val ui = result.value ?: return
+        val file = ui.stack.frames.getOrNull(index) ?: return
+        viewModelScope.launch {
+            val picture = withContext(Dispatchers.IO) { loadThumbnail(file, 1400) }
+            update(ui.stack) { it.copy(frame = picture, frameIndex = index, view = ResultView.Frame) }
+        }
+    }
+
+    fun setAnchor(index: Int) = result.update { ui ->
+        ui?.copy(options = ui.options.copy(anchor = if (ui.options.anchor == index) -1 else index))
     }
 
     private fun leaveResult() {
         renderJob?.cancel()
         stackJob?.cancel()
+        editor.value?.close()
+        editor.value = null
         val old = engine
         engine = null
         result.value = null
@@ -495,12 +545,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         renderJob?.cancel()
         val old = engine
         engine = null
-        val frames = ui.stack.frames.filterIndexed { i, _ -> i !in ui.excluded }
+        val used = ui.stack.frames.indices.filter { it !in ui.excluded }
+        val frames = used.map { ui.stack.frames[it] }
         stackJob = viewModelScope.launch {
             old?.close()
             update(ui.stack) { it.copy(progress = StackProgress("Starting", 0, frames.size, 0f), error = null) }
             try {
-                val built = StackEngine.build(frames, ui.options, maxPixels) { p ->
+                val built = StackEngine.build(frames, ui.options.copy(anchor = used.indexOf(ui.options.anchor)), maxPixels) { p ->
                     update(ui.stack) { it.copy(progress = p) }
                 }
                 if (result.value?.stack?.id != ui.stack.id) {
@@ -514,9 +565,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         view = ResultView.Stacked, leftOut = built.leftOut,
                     )
                 }
-                val picture = built.render(result.value?.finish ?: ui.finish)
-                update(ui.stack) { it.copy(stacked = picture, progress = null) }
-                if (picture != null) store.saveResult(ui.stack, picture)
+                val picture = checkNotNull(built.render(result.value?.finish ?: ui.finish))
+                val depth = built.renderDepth(grey = true)
+                // An earlier edit carries over to the new stack.
+                val edit = savedEdit(ui.stack)
+                val edited = if (edit.isNeutral) null else EditRenderer(picture, depth).export(edit)
+                update(ui.stack) {
+                    it.copy(stacked = picture, edited = edited, progress = null, view = if (edited != null) ResultView.Edited else ResultView.Stacked)
+                }
+                store.saveResult(ui.stack, picture)
+                if (depth != null) store.saveDepth(ui.stack, depth)
+                store.saveEdited(ui.stack, edited, if (edited != null) edit.toJson() else null)
                 refreshLibrary()
             } catch (e: CancellationException) {
                 update(ui.stack) { it.copy(progress = null) }
@@ -534,18 +593,94 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         stackJob?.cancel()
     }
 
-    fun setFinish(finish: Finish) {
+    fun setPolish(on: Boolean) {
         val ui = result.value ?: return
-        result.value = ui.copy(finish = finish)
+        result.value = ui.copy(polish = on)
         val current = engine ?: return
         renderJob?.cancel()
         renderJob = viewModelScope.launch {
-            delay(60)
-            val picture = current.render(finish) ?: return@launch
-            update(ui.stack) { it.copy(stacked = picture) }
-            delay(600)
+            val picture = current.render(if (on) Finish() else Finish.Plain) ?: return@launch
+            val edit = savedEdit(ui.stack)
+            val edited = if (edit.isNeutral) null else EditRenderer(picture, readDepth(ui.stack)).export(edit)
+            update(ui.stack) { it.copy(stacked = picture, edited = edited) }
             store.saveResult(ui.stack, picture)
+            if (edited != null) store.saveEdited(ui.stack, edited, edit.toJson())
         }
+    }
+
+    private suspend fun savedEdit(stack: Stack): Edit = withContext(Dispatchers.IO) {
+        if (stack.editFile.exists()) Edit.fromJson(stack.editFile.readText()) else Edit()
+    }
+
+    private suspend fun readDepth(stack: Stack): Bitmap? = withContext(Dispatchers.IO) {
+        if (stack.depth.exists()) BitmapFactory.decodeFile(stack.depth.path) else null
+    }
+
+    // ------------------------------------------------------------------ editing
+
+    val editor = MutableStateFlow<Editor?>(null)
+
+    fun edit() {
+        val ui = result.value ?: return
+        val base = ui.stacked ?: return
+        if (ui.progress != null || editor.value != null) return
+        viewModelScope.launch {
+            renderJob?.join()
+            val opened = Editor(
+                viewModelScope, ui.stack, result.value?.stacked ?: base, readDepth(ui.stack), savedEdit(ui.stack), engine, ui.finish,
+            ) { e ->
+                Log.w(TAG, "Editing failed", e)
+                message.value = if (e is OutOfMemoryError) "Not enough memory. Close other apps and try again." else e.message
+            }
+            editor.value = opened
+            screen.value = Screen.Edit
+        }
+    }
+
+    /** Leaves the editor. Keeping the changes writes the edited picture next to the stack. */
+    fun closeEditor(keep: Boolean) {
+        val open = editor.value ?: return
+        val stack = open.stack
+        if (!keep) {
+            if (open.repaired != null) keepRepairs(open)
+            leaveEditor(open)
+            return
+        }
+        if (result.value?.saving == true) return
+        viewModelScope.launch {
+            update(stack) { it.copy(saving = true) }
+            try {
+                val edit = open.state.value.edit
+                val edited = if (edit.isNeutral) null else open.finish()
+                val base = open.repaired
+                update(stack) {
+                    it.copy(edited = edited, stacked = base ?: it.stacked, view = if (edited != null) ResultView.Edited else ResultView.Stacked)
+                }
+                leaveEditor(open)
+                if (base != null) store.saveResult(stack, base)
+                store.saveEdited(stack, edited, if (edited != null) edit.toJson() else null)
+                refreshLibrary()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                report(e as? Exception ?: IllegalStateException("Not enough memory to finish the picture"))
+            } finally {
+                update(stack) { it.copy(saving = false) }
+            }
+        }
+    }
+
+    /** Repairs change the stack itself, so they stay even when the other edits are dropped. */
+    private fun keepRepairs(open: Editor) {
+        val base = open.repaired ?: return
+        update(open.stack) { it.copy(stacked = base) }
+        viewModelScope.launch { store.saveResult(open.stack, base) }
+    }
+
+    private fun leaveEditor(open: Editor) {
+        open.close()
+        editor.value = null
+        screen.value = Screen.Result(open.stack.id)
     }
 
     fun setView(view: ResultView) {
@@ -566,12 +701,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** True while the stack is in memory, so sharpness, clarity and comparisons are available. */
+    /** True while the stack is in memory, so comparisons and repairs are available. */
     val canAdjust: Boolean get() = engine != null
 
     fun saveJpeg(then: ((Uri) -> Unit)? = null) = save { stack, picture ->
         renderJob?.join()
-        store.saveResult(stack, picture)
+        if (!stack.picture.exists()) store.saveResult(stack, picture)
         val uri = store.exportJpeg(stack)
         if (then != null) then(uri) else message.value = "Saved to Pictures / Focus Stack Pro"
     }
@@ -588,7 +723,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun save(block: suspend (Stack, Bitmap) -> Unit) {
         val ui = result.value ?: return
-        val picture = ui.stacked ?: return
+        val picture = ui.final ?: return
         if (ui.saving) return
         viewModelScope.launch {
             update(ui.stack) { it.copy(saving = true) }

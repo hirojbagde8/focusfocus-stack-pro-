@@ -36,7 +36,7 @@ class StackEngineTest {
             val started = System.currentTimeMillis()
             var last = 0f
             val engine = StackEngine.build(frames, StackOptions(method), 50_000_000) { last = it.fraction }
-            val result = engine.render(Finish(0f, 0f, 0f, 0f, 0f))!!
+            val result = engine.render(Finish.Plain)!!
             val detail = Samples.detail(result)
             Log.i("FocusStackTest", "$method detail $detail, best frame $sharpest, ${System.currentTimeMillis() - started} ms")
             assertTrue("$method: $detail should beat $sharpest", detail > sharpest * 1.25)

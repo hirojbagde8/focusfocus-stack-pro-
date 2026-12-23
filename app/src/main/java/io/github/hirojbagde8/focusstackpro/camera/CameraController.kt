@@ -87,7 +87,7 @@ data class Readout(
     val dim: Boolean get() = (iso ?: 0) >= 1000 || (shutterNs ?: 0L) > 26_000_000L
 }
 
-data class PeakingOptions(val enabled: Boolean = true, val threshold: Int = 60, val argb: Int = 0xFF5CFFB0.toInt())
+data class PeakingOptions(val enabled: Boolean = true, val threshold: Int = 60, val argb: Int = 0xFF5CFFB0.toInt(), val zebra: Boolean = false)
 
 enum class Shooting { Handheld, Tripod }
 
@@ -442,7 +442,7 @@ class CameraController(context: Context) {
             val options = peaking.value
             // Three buffers in turn, so the one on screen is never written to.
             overlayIndex = (overlayIndex + 1) % overlays.size
-            val overlay = if (!options.enabled) null else {
+            val overlay = if (!options.enabled && !options.zebra) null else {
                 overlays[overlayIndex]?.takeIf { it.width == w && it.height == h }
                     ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { overlays[overlayIndex] = it }
             }
@@ -453,7 +453,7 @@ class CameraController(context: Context) {
             val abgr = (c and 0xFF00FF00.toInt()) or ((c and 0xFF) shl 16) or ((c shr 16) and 0xFF)
             NativeStacker.analysePreview(
                 plane.buffer, image.width, image.height, plane.rowStride, rotation, lens.front,
-                options.threshold, abgr, overlay, histogram, tiles,
+                if (options.enabled) options.threshold else Int.MAX_VALUE, abgr, options.zebra, overlay, histogram, tiles,
             )
             if (session?.analysis === reader) {
                 val analysed = ViewfinderFrame(overlay, histogram, tiles, image.timestamp)

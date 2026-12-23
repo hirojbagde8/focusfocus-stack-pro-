@@ -36,6 +36,10 @@ object Optics {
         return (ceil(range.span / step).toInt() + 1).coerceIn(3, MAX_FRAMES)
     }
 
+    /** Focus as a point on the lens travel: 0.00 is as close as the lens goes, 1.00 is infinity. */
+    fun position(lens: Lens, dioptres: Float): String =
+        String.format(Locale.US, "%.2f", if (lens.closest > 0) (1 - dioptres / lens.closest).coerceIn(0f, 1f) else 1f)
+
     fun distance(lens: Lens, dioptres: Float): String = when {
         !lens.calibrated -> "${(100 * dioptres / lens.closest).roundToInt()}"
         dioptres < 0.05f -> "∞"

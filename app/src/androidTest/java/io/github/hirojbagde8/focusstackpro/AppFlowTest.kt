@@ -12,8 +12,16 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import io.github.hirojbagde8.focusstackpro.camera.Shooting
+import io.github.hirojbagde8.focusstackpro.edit.Edit
+import io.github.hirojbagde8.focusstackpro.edit.Editor
+import io.github.hirojbagde8.focusstackpro.edit.Look
+import io.github.hirojbagde8.focusstackpro.edit.NativeEditor
+import io.github.hirojbagde8.focusstackpro.edit.Panel
+import io.github.hirojbagde8.focusstackpro.edit.Ratio
+import io.github.hirojbagde8.focusstackpro.edit.Tool
 import io.github.hirojbagde8.focusstackpro.stack.StackMethod
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -35,6 +43,78 @@ class AppFlowTest {
         }
         Samples.screenshot("timeout")
         throw AssertionError("Timed out waiting for $what")
+    }
+
+    /** Every kind of edit on a real stack, then saving, reopening and removing it again. */
+    private fun editPicture(scenario: ActivityScenario<MainActivity>, model: AppViewModel) {
+        fun open(): Editor {
+            scenario.onActivity { model.edit() }
+            waitFor("editor") { model.editor.value?.state?.value?.picture != null }
+            return model.editor.value!!
+        }
+        fun settled(editor: Editor) = waitFor("full-size preview") { editor.state.value.picture!!.bitmap.width == editor.width }
+
+        var editor = open()
+        val stack = editor.stack
+        assertEquals(Edit.SLOTS, NativeEditor.adjustmentCount())
+        waitFor("looks") { editor.state.value.looks.size == Look.entries.size + 1 }
+        settled(editor)
+        scenario.onActivity { editor.automatic() }
+        waitFor("auto") { !editor.state.value.edit.isNeutral }
+        Thread.sleep(1000)
+        Samples.screenshot("20_edit_light")
+        scenario.onActivity { editor.undo() }
+        assertTrue(editor.state.value.edit.isNeutral)
+        scenario.onActivity { editor.redo() }
+        assertFalse(editor.state.value.edit.isNeutral)
+
+        scenario.onActivity { editor.show(Panel.Looks); editor.change("look") { it.copy(look = Look.Vivid) } }
+        Thread.sleep(1500)
+        Samples.screenshot("21_edit_looks")
+        scenario.onActivity { editor.show(Panel.Colour); editor.change("mix") { e -> e.copy(mixer = List(24) { if (it == 11) 60 else 0 }) } }
+        Thread.sleep(1200)
+        Samples.screenshot("22_edit_colour")
+        scenario.onActivity { editor.show(Panel.Background) }
+        Thread.sleep(1200)
+        Samples.screenshot("23_edit_background_guide")
+        scenario.onActivity {
+            editor.change("b") { it.with(Tool.BackStart, 45).with(Tool.BackLight, -65).with(Tool.BackBlur, 50) }
+            editor.show(Panel.Retouch)
+        }
+        // One spot healed, then a stroke copied from the last frame of the bracket.
+        scenario.onActivity { editor.heal(0.3f, 0.75f, 0.03f) }
+        waitFor("healed spot") { editor.state.value.edit.spots.size == 1 }
+        scenario.onActivity { editor.chooseRepairFrame(editor.repairFrames.last()) }
+        waitFor("repair frame") { editor.state.value.repairFrame != null && editor.state.value.busy == null }
+        scenario.onActivity { editor.paint(floatArrayOf(0.3f, 0.3f, 0.5f, 0.35f), 0.05f) }
+        waitFor("repair") { editor.state.value.repairs == 1 && editor.state.value.busy == null }
+        scenario.onActivity { editor.undoRepair() }
+        waitFor("repair undone") { editor.state.value.repairs == 0 && editor.state.value.busy == null }
+        Thread.sleep(1200)
+        Samples.screenshot("24_edit_retouch")
+        scenario.onActivity {
+            editor.show(Panel.Crop)
+            editor.change("crop") { it.copy(frame = it.frame.copy(angle = 4f).shaped(Ratio.Portrait, editor.width, editor.height)) }
+        }
+        Thread.sleep(1200)
+        Samples.screenshot("25_edit_crop")
+        val made = editor.state.value.edit
+        assertEquals("settings survive being written down", made, Edit.fromJson(made.toJson()))
+
+        scenario.onActivity { model.closeEditor(keep = true) }
+        waitFor("saved edit", 60) { model.screen.value is Screen.Result && stack.edited.exists() && stack.editFile.exists() }
+        val edited = model.result.value!!.edited!!
+        assertEquals("4:5 crop", 0.8f, edited.width.toFloat() / edited.height, 0.01f)
+        Samples.save(edited, "edited")
+        Thread.sleep(1000)
+        Samples.screenshot("26_edited_result")
+
+        // Reopening brings the same settings back, and clearing them removes the edited picture.
+        editor = open()
+        assertEquals(made, editor.state.value.edit)
+        scenario.onActivity { editor.change("clear") { Edit() }; model.closeEditor(keep = true) }
+        waitFor("edit removed", 60) { model.screen.value is Screen.Result && !stack.edited.exists() }
+        assertNull(model.result.value!!.edited)
     }
 
     private fun result(model: AppViewModel) = model.result.value?.takeIf { it.stacked != null && it.progress == null }
@@ -178,6 +258,8 @@ class AppFlowTest {
             waitFor("stack", 180) { model.result.value?.let { it.stacked != null && it.progress == null } == true }
             Thread.sleep(1200)
             Samples.screenshot("6_result")
+            assertTrue("depth is kept for the editor", stack.depth.exists())
+            editPicture(scenario, model)
             scenario.onActivity { model.setView(ResultView.Single) }
             waitFor("single") { model.result.value?.single != null }
             Thread.sleep(800)
@@ -192,12 +274,17 @@ class AppFlowTest {
             waitFor("gallery") { model.message.value?.startsWith("Saved") == true }
             scenario.onActivity {
                 model.toggleFrame(0)
+                model.setAnchor(3)
                 model.setOptions(model.result.value!!.options.copy(method = StackMethod.Pyramid))
             }
             assertTrue(model.result.value!!.needsRestack)
             scenario.onActivity { model.restack() }
             waitFor("second stack", 180) { model.result.value?.let { it.progress == null && !it.needsRestack } == true }
             assertNotNull(model.result.value!!.stacked)
+            scenario.onActivity { model.showFrame(3) }
+            waitFor("frame") { model.result.value?.frame != null }
+            Thread.sleep(600)
+            Samples.screenshot("12_anchor")
             scenario.onActivity { model.showLibrary() }
             Thread.sleep(2000)
             Samples.screenshot("9_library")

@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -75,6 +76,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hirojbagde8.focusstackpro.AppViewModel
 import io.github.hirojbagde8.focusstackpro.ResultUi
 import io.github.hirojbagde8.focusstackpro.ResultView
+import io.github.hirojbagde8.focusstackpro.stack.Alignment as FrameAlignment
 import io.github.hirojbagde8.focusstackpro.stack.StackMethod
 import io.github.hirojbagde8.focusstackpro.stack.StackProgress
 import kotlin.math.max
@@ -106,7 +108,7 @@ fun ResultScreen(model: AppViewModel) {
                 Text(ui.stack.title, style = Type.Value, maxLines = 1)
                 Text(ui.stack.notes, style = Type.Small, maxLines = 1)
             }
-            val done = ui.stacked != null && !stacking
+            val done = ui.final != null && !stacking
             IconButton(Icons.Share, "Share", enabled = done && !ui.saving) {
                 model.saveJpeg { uri ->
                     val send = Intent(Intent.ACTION_SEND).setType("image/jpeg").putExtra(Intent.EXTRA_STREAM, uri)
@@ -125,7 +127,9 @@ fun ResultScreen(model: AppViewModel) {
         }
 
         val shown: Bitmap? = when (ui.view) {
+            ResultView.Edited -> ui.edited ?: ui.stacked
             ResultView.Stacked -> ui.stacked
+            ResultView.Frame -> ui.frame
             ResultView.Single -> ui.single
             ResultView.Depth -> ui.depth
         }
@@ -138,7 +142,7 @@ fun ResultScreen(model: AppViewModel) {
                 Text(it, Modifier.padding(32.dp), style = Type.Body, textAlign = TextAlign.Center)
             }
             if (picture == null && !stacking && ui.error == null) {
-                Text(if (ui.stacked == null) "Not stacked yet" else "Preparing", style = Type.Small)
+                Text("Preparing", style = Type.Small)
             }
         }
         Panel(model, ui, stacking)
@@ -184,14 +188,18 @@ private fun Panel(model: AppViewModel, ui: ResultUi, stacking: Boolean) = Column
     Modifier.fillMaxWidth().background(Ink.Panel),
 ) {
     if (stacking) return@Column
-    val adjustable = model.canAdjust
-    var tab by rememberSaveable(adjustable) { mutableIntStateOf(if (adjustable || ui.stacked == null) 0 else 1) }
-    Column(Modifier.padding(horizontal = 16.dp).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (adjustable) {
-            Segments(listOf("Stacked", "Best single", "Depth"), ui.view.ordinal) { model.setView(ResultView.entries[it]) }
+    val inMemory = model.canAdjust
+    var tab by rememberSaveable(ui.stack.id) { mutableIntStateOf(if (ui.stacked == null && !ui.stack.result.exists()) 1 else 0) }
+    var anchoring by rememberSaveable(ui.stack.id) { mutableStateOf(tab == 1) }
+    Column(Modifier.padding(horizontal = 16.dp).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val views = buildList {
+            if (ui.edited != null) add(ResultView.Edited to "Edited")
+            if (ui.stacked != null) add(ResultView.Stacked to "Stacked")
+            if (inMemory) { add(ResultView.Single to "Best single"); add(ResultView.Depth to "Depth") }
         }
+        if (views.size > 1) Segments(views.map { it.second }, views.indexOfFirst { it.first == ui.view }) { model.setView(views[it].first) }
         Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            listOf("Look", "Method", "Frames").forEachIndexed { i, name ->
+            listOf("Method", "Frames and anchor").forEachIndexed { i, name ->
                 Text(
                     name, Modifier.clickable(role = Role.Tab) { tab = i }.padding(vertical = 8.dp),
                     style = Type.Value, color = if (tab == i) Ink.Accent else Ink.Muted,
@@ -200,62 +208,58 @@ private fun Panel(model: AppViewModel, ui: ResultUi, stacking: Boolean) = Column
         }
     }
     Column(
-        Modifier.height(218.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+        Modifier.height(196.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        when (tab) {
-            0 -> if (adjustable) {
-                val finish = ui.finish
-                Setting("Light", finish.light, 0f..1f) { model.setFinish(finish.copy(light = it)) }
-                Setting("Sharpness", finish.sharpness, 0f..1f) { model.setFinish(finish.copy(sharpness = it)) }
-                Setting("Clarity", finish.clarity, 0f..1f) { model.setFinish(finish.copy(clarity = it)) }
-                Setting("Colour", finish.colour, -1f..1f) { model.setFinish(finish.copy(colour = it)) }
-                Setting("Noise", finish.noise, 0f..1f) { model.setFinish(finish.copy(noise = it)) }
-            } else {
-                Text("Stack again to change the look or compare with a single photo.", Modifier.padding(top = 8.dp), style = Type.Body, color = Ink.Muted)
+        val options = ui.options
+        if (tab == 0) {
+            Segments(StackMethod.entries.map { it.title }, options.method.ordinal) {
+                model.setOptions(options.copy(method = StackMethod.entries[it]))
             }
-            1 -> {
-                val options = ui.options
-                Segments(StackMethod.entries.map { it.title }, options.method.ordinal) {
-                    model.setOptions(options.copy(method = StackMethod.entries[it]))
-                }
-                Text(options.method.summary, style = Type.Small)
-                Setting("Radius", options.radius.toFloat(), 1f..16f, "${options.radius}", steps = 14) {
-                    model.setOptions(options.copy(radius = it.roundToInt()))
-                }
-                Setting("Smoothing", options.smoothing.toFloat(), 0f..10f, "${options.smoothing}", steps = 9) {
-                    model.setOptions(options.copy(smoothing = it.roundToInt()))
-                }
+            Text(options.method.summary, style = Type.Small)
+            Text("Alignment", style = Type.Body)
+            Segments(FrameAlignment.entries.map { it.title }, options.alignment.ordinal) {
+                model.setOptions(options.copy(alignment = FrameAlignment.entries[it]))
             }
-            else -> {
-                Text("Tap a frame to leave it out, then stack again.", style = Type.Small)
-                Filmstrip(model, ui)
-                if (ui.leftOut.isNotEmpty()) {
-                    Text(
-                        if (ui.leftOut.size == 1) "1 frame did not match the others and was left out."
-                        else "${ui.leftOut.size} frames did not match the others and were left out.",
-                        style = Type.Small, color = Ink.Accent,
-                    )
-                }
+            Setting("Radius", options.radius.toFloat(), 1f..16f, "${options.radius}", steps = 14) {
+                model.setOptions(options.copy(radius = it.roundToInt()))
+            }
+            Setting("Smoothing", options.smoothing.toFloat(), 0f..10f, "${options.smoothing}", steps = 9) {
+                model.setOptions(options.copy(smoothing = it.roundToInt()))
+            }
+            Text("Starting look", style = Type.Body)
+            Segments(listOf("Balanced", "Plain"), if (ui.polish) 0 else 1) { model.setPolish(it == 0) }
+            Text("Balanced evens out light and noise for you. Plain shows the merged frames untouched.", style = Type.Small)
+        } else {
+            Segments(listOf("Anchor", "Leave out"), if (anchoring) 0 else 1) { anchoring = it == 0 }
+            Text(
+                if (anchoring) "The anchor sets the framing, and the other frames line up with it. Tap the one where your subject is clearest."
+                else "Tap a frame to leave it out, then stack again.",
+                style = Type.Small,
+            )
+            Filmstrip(model, ui, anchoring)
+            if (ui.leftOut.isNotEmpty()) {
+                Text(
+                    if (ui.leftOut.size == 1) "1 frame did not match the others and was left out."
+                    else "${ui.leftOut.size} frames did not match the others and were left out.",
+                    style = Type.Small, color = Ink.Accent,
+                )
             }
         }
     }
-    Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val enough = ui.stack.frames.size - ui.excluded.size >= 2
         val fresh = ui.stacked == null || ui.needsRestack
-        PillButton(
-            if (ui.stacked == null) "Stack" else "Stack again", Modifier.weight(1f), filled = fresh,
-            enabled = enough, icon = Icons.Layers,
-        ) { model.restack() }
-        PillButton(
-            if (ui.saving) "Saving" else "Save", Modifier.weight(1f), filled = !fresh,
-            enabled = ui.stacked != null && !ui.saving, icon = Icons.Save,
-        ) { model.saveJpeg() }
+        PillButton(if (ui.stacked == null) "Stack" else "Restack", Modifier.weight(1f), filled = fresh, enabled = enough, icon = Icons.Layers) { model.restack() }
+        if (ui.stacked != null) {
+            PillButton("Edit", Modifier.weight(1f), filled = !fresh, enabled = !ui.saving, icon = Icons.Brush) { model.edit() }
+            PillButton(if (ui.saving) "Saving" else "Save", Modifier.weight(1f), enabled = !ui.saving, icon = Icons.Save) { model.saveJpeg() }
+        }
     }
 }
 
 @Composable
-private fun Setting(
+internal fun Setting(
     name: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String = "${(value * 100).roundToInt()}", steps: Int = 0,
     onChange: (Float) -> Unit,
 ) = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -272,24 +276,29 @@ private fun Setting(
 }
 
 @Composable
-private fun Filmstrip(model: AppViewModel, ui: ResultUi) = LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+private fun Filmstrip(model: AppViewModel, ui: ResultUi, anchoring: Boolean) = LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
     itemsIndexed(ui.stack.frames, key = { _, f -> f.name }) { i, file ->
         val left = i in ui.excluded
+        val anchor = i == ui.options.anchor
         val thumb by produceState<ImageBitmap?>(null, file) {
             value = withContext(Dispatchers.IO) { loadThumbnail(file, 160)?.asImageBitmap() }
         }
         Box(
             Modifier
-                .size(56.dp).clip(RoundedCornerShape(8.dp)).background(Ink.Raised)
-                .border(1.5.dp, if (left) Ink.Danger else Color.Transparent, RoundedCornerShape(8.dp))
-                .clickable(role = Role.Checkbox) { model.toggleFrame(i) }
-                .semantics { contentDescription = "Frame ${i + 1}, ${if (left) "left out" else "used"}" },
+                .size(66.dp).clip(RoundedCornerShape(8.dp)).background(Ink.Raised)
+                .border(2.dp, if (left) Ink.Danger else if (anchor) Ink.Accent else Color.Transparent, RoundedCornerShape(8.dp))
+                .clickable(role = Role.Checkbox) {
+                    model.showFrame(i)
+                    if (anchoring) model.setAnchor(i) else model.toggleFrame(i)
+                }
+                .semantics { contentDescription = "Frame ${i + 1}, ${if (left) "left out" else if (anchor) "anchor" else "used"}" },
         ) {
             thumb?.let { Image(it, null, Modifier.fillMaxSize().alpha(if (left) 0.3f else 1f), contentScale = ContentScale.Crop) }
             Text(
                 "${i + 1}", Modifier.align(Alignment.BottomEnd).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 4.dp),
                 style = Type.Small, color = Ink.Text,
             )
+            if (anchor) Icon(Icons.Anchor, null, Modifier.align(Alignment.TopStart).padding(3.dp).size(18.dp), tint = Ink.Accent)
         }
     }
 }

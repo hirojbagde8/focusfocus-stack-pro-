@@ -1,11 +1,8 @@
 #include "focus_stacker.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <functional>
-#include <thread>
 
 namespace fstack {
 namespace {
@@ -13,72 +10,7 @@ namespace {
 constexpr int kScale = 64;                 // fixed-point units per 8-bit step
 constexpr float kMaxValue = 255.f * kScale;
 
-inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
-inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
-inline float smoothstep(float a, float b, float x) {
-    const float t = clampf((x - a) / (b - a), 0.f, 1.f);
-    return t * t * (3.f - 2.f * t);
-}
-
-// Runs fn(begin, end) over [0, n) in chunks spread across threads.
-template <class F>
-void parallel(int threads, int n, int chunk, F&& fn) {
-    if (n <= 0) return;
-    const int jobs = (n + chunk - 1) / chunk;
-    const int workers = std::min(threads, jobs);
-    if (workers <= 1) { fn(0, n); return; }
-    std::atomic<int> next{0};
-    auto run = [&] {
-        for (;;) {
-            const int j = next.fetch_add(1);
-            if (j >= jobs) return;
-            fn(j * chunk, std::min(n, (j + 1) * chunk));
-        }
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(workers - 1);
-    for (int i = 1; i < workers; ++i) pool.emplace_back(run);
-    run();
-    for (auto& t : pool) t.join();
-}
-
 // ---------------------------------------------------------------- filters
-
-// 5-tap binomial blur and 2:1 decimation, even samples kept.
-template <class In, class Out, class Acc>
-void downsample(const Plane<In>& s, Plane<Out>& d, int threads, Acc round, int shift) {
-    d = Plane<Out>((s.w + 1) / 2, (s.h + 1) / 2);
-    parallel(threads, d.h, 32, [&](int y0, int y1) {
-        std::vector<Acc> tmp(s.w + 8);
-        Acc* t = tmp.data() + 4;
-        for (int y = y0; y < y1; ++y) {
-            const int c = 2 * y;
-            const In* a = s.row(clampi(c - 2, 0, s.h - 1));
-            const In* b = s.row(clampi(c - 1, 0, s.h - 1));
-            const In* m = s.row(clampi(c, 0, s.h - 1));
-            const In* e = s.row(clampi(c + 1, 0, s.h - 1));
-            const In* f = s.row(clampi(c + 2, 0, s.h - 1));
-            for (int x = 0; x < s.w; ++x)
-                t[x] = Acc(a[x]) + Acc(f[x]) + 4 * (Acc(b[x]) + Acc(e[x])) + 6 * Acc(m[x]);
-            t[-1] = t[-2] = t[0];
-            t[s.w] = t[s.w + 1] = t[s.w + 2] = t[s.w - 1];
-            Out* o = d.row(y);
-            for (int x = 0; x < d.w; ++x) {
-                const Acc* p = t + 2 * x;
-                const Acc v = p[-2] + p[2] + 4 * (p[-1] + p[1]) + 6 * p[0] + round;
-                if constexpr (std::is_integral<Acc>::value) o[x] = Out(v >> shift);
-                else o[x] = Out(v * Acc(1.0 / 256.0));
-            }
-        }
-    });
-}
-
-inline void down16(const Plane<int16_t>& s, Plane<int16_t>& d, int threads) {
-    downsample<int16_t, int16_t, int32_t>(s, d, threads, 128, 8);
-}
-inline void downf(const Plane<float>& s, Plane<float>& d, int threads) {
-    downsample<float, float, float>(s, d, threads, 0.f, 0);
-}
 
 // One row of the 2x expansion of c, matching downsample()'s sample positions.
 void expandRow(const Plane<int16_t>& c, int y, int w, int32_t* out, int32_t* tmp) {
@@ -118,44 +50,6 @@ void smooth(Plane<float>& p, int threads) {
             float* o = p.row(y);
             for (int x = 0; x < s.w; ++x)
                 o[x] = (t[x - 2] + t[x + 2] + 4 * (t[x - 1] + t[x + 1]) + 6 * t[x]) * (1.f / 256.f);
-        }
-    });
-}
-
-// Box blur with replicated borders, done in place; two calls approximate a Gaussian.
-void boxBlur(Plane<float>& p, int r, int threads) {
-    if (r <= 0) return;
-    const int w = p.w, h = p.h;
-    const float norm = 1.f / float(2 * r + 1);
-    parallel(threads, h, 32, [&](int y0, int y1) {
-        std::vector<float> line(w + 2 * r + 1);
-        for (int y = y0; y < y1; ++y) {
-            float* s = p.row(y);
-            for (int x = -r; x <= w + r; ++x) line[x + r] = s[clampi(x, 0, w - 1)];
-            double acc = 0;
-            for (int x = 0; x < 2 * r + 1; ++x) acc += line[x];
-            for (int x = 0; x < w; ++x) {
-                s[x] = float(acc) * norm;
-                acc += double(line[x + 2 * r + 1]) - line[x];
-            }
-        }
-    });
-    parallel(threads, w, 64, [&](int x0, int x1) {
-        const int n = x1 - x0;
-        std::vector<float> col(size_t(n) * (h + 2 * r + 1));
-        for (int y = -r; y <= h + r; ++y)
-            std::memcpy(&col[size_t(y + r) * n], p.row(clampi(y, 0, h - 1)) + x0, n * sizeof(float));
-        std::vector<double> acc(n, 0.0);
-        for (int y = 0; y < 2 * r + 1; ++y)
-            for (int x = 0; x < n; ++x) acc[x] += col[size_t(y) * n + x];
-        for (int y = 0; y < h; ++y) {
-            float* o = p.row(y) + x0;
-            const float* in = &col[size_t(y + 2 * r + 1) * n];
-            const float* out = &col[size_t(y) * n];
-            for (int x = 0; x < n; ++x) {
-                o[x] = float(acc[x]) * norm;
-                acc[x] += double(in[x]) - out[x];
-            }
         }
     });
 }
@@ -352,34 +246,6 @@ void coarseShift(const Plane<float>& t, const Plane<float>& i, int& bx, int& by)
 
 // ---------------------------------------------------------------- resampling
 
-struct Kernel {  // Lanczos-3, 512 phases
-    float w[513][6];
-    Kernel() {
-        for (int p = 0; p <= 512; ++p) {
-            const double f = p / 512.0;
-            double sum = 0, c[6];
-            for (int k = 0; k < 6; ++k) {
-                const double x = f - (k - 2);
-                const double px = M_PI * x;
-                c[k] = std::fabs(x) < 1e-9 ? 1.0
-                     : std::fabs(x) >= 3 ? 0.0 : 3 * std::sin(px) * std::sin(px / 3) / (px * px);
-                sum += c[k];
-            }
-            for (int k = 0; k < 6; ++k) w[p][k] = float(c[k] / sum);
-        }
-    }
-};
-const Kernel& kernel() { static const Kernel k; return k; }
-
-typedef float Vec4 __attribute__((vector_size(16)));
-typedef uint8_t Byte4 __attribute__((vector_size(4)));
-
-inline Vec4 loadPixel(const uint8_t* p) {
-    Byte4 b;
-    std::memcpy(&b, p, 4);
-    return __builtin_convertvector(b, Vec4);
-}
-
 struct RowMapper {  // homography evaluated along one output row
     double a, b, c, d, e, f, g, h, i;
     double hw, hh;
@@ -425,7 +291,7 @@ Stacker::Stacker(const Options& options, int frameCount, int fullWidth, int full
     : opt_(options), n_(frameCount), fullW_(fullWidth), fullH_(fullHeight) {
     opt_.radius = clampi(opt_.radius, 1, 16);
     opt_.smoothing = clampi(opt_.smoothing, 0, 10);
-    threads_ = opt_.threads > 0 ? opt_.threads : clampi(int(std::thread::hardware_concurrency()), 1, 8);
+    threads_ = opt_.threads > 0 ? opt_.threads : defaultThreads();
     toFrame_.assign(n_, Homography());
     gain_.assign(n_, {1.f, 1.f, 1.f});
     used_.assign(n_, 1);
@@ -568,6 +434,7 @@ void Stacker::finishAlignment() {
             if (scales[i] > bestScale) { bestScale = scales[i]; narrow = i; }
         }
         reference_ = bestScale / scales[middle] < 1.002 ? middle : narrow;
+        if (opt_.anchor >= 0 && opt_.anchor < n_ && used_[opt_.anchor]) reference_ = opt_.anchor;
         const Homography inv = chain_[reference_].inverse();
         for (int i : members) {
             toFrame_[i] = i == reference_ ? Homography() : chain_[i] * inv;
@@ -1320,6 +1187,93 @@ void Stacker::renderDepth(uint8_t* rgba, size_t stride, int rotation) const {
             }
         }
     });
+}
+
+void Stacker::renderDepthGrey(uint8_t* rgba, size_t stride, int rotation) const {
+    if (depth_.empty()) return;
+    const Placement place{depth_.w, depth_.h, rotation, stride};
+    const float norm = n_ > 1 ? 255.f / (n_ - 1) : 0.f;
+    parallel(threads_, depth_.h, 32, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const float* d = depth_.row(y);
+            for (int x = 0; x < depth_.w; ++x) {
+                uint8_t* o = place.at(rgba, x, y);
+                o[0] = o[1] = o[2] = uint8_t(clampf(d[x] * norm + 0.5f, 0.f, 255.f));
+                o[3] = 255;
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- stacker: repair brush
+
+void Stacker::loadBrush(int index, const uint8_t* rgba, int w, int h, size_t stride) {
+    if (!isUsed(index) || w != fullW_ || h != fullH_) return;
+    warpColour(index, rgba, w, h, stride, brush_);
+    brushFrame_ = index;
+}
+
+void Stacker::paint(const float* xy, int count, float radius, int rotation) {
+    if (count < 1 || brushFrame_ < 0 || result_[0].empty()) return;
+    const int w = crop_.w, h = crop_.h;
+    const float r = std::max(2.f, radius * std::min(w, h));
+    std::vector<float> px(count), py(count);
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < count; ++i) {  // upright picture -> sensor orientation
+        const float u = xy[2 * i], v = xy[2 * i + 1];
+        float a = u, b = v;
+        if (rotation == 90) { a = v; b = 1 - u; }
+        else if (rotation == 180) { a = 1 - u; b = 1 - v; }
+        else if (rotation == 270) { a = 1 - v; b = u; }
+        px[i] = a * w; py[i] = b * h;
+        x0 = std::min(x0, px[i]); x1 = std::max(x1, px[i]); y0 = std::min(y0, py[i]); y1 = std::max(y1, py[i]);
+    }
+    Rect area;
+    area.x = clampi(int(x0 - r) - 1, 0, w - 1); area.y = clampi(int(y0 - r) - 1, 0, h - 1);
+    area.w = clampi(int(x1 + r) + 2, 1, w) - area.x; area.h = clampi(int(y1 + r) + 2, 1, h) - area.y;
+    if (area.w <= 0 || area.h <= 0) return;
+
+    Plane<float> mask(area.w, area.h);
+    mask.fill(0.f);
+    for (int i = 0; i < count; ++i) {  // each piece of the stroke touches only its own surroundings
+        const int j = std::min(i + 1, count - 1);
+        const float ax = px[i], ay = py[i], dx = px[j] - ax, dy = py[j] - ay, len = dx * dx + dy * dy;
+        const int sx = std::max(area.x, int(std::min(ax, px[j]) - r)), ex = std::min(area.x + area.w - 1, int(std::max(ax, px[j]) + r) + 1);
+        const int sy = std::max(area.y, int(std::min(ay, py[j]) - r)), ey = std::min(area.y + area.h - 1, int(std::max(ay, py[j]) + r) + 1);
+        for (int y = sy; y <= ey; ++y) {
+            float* m = mask.row(y - area.y);
+            for (int x = sx; x <= ex; ++x) {
+                const float t = len > 0 ? clampf(((x - ax) * dx + (y - ay) * dy) / len, 0.f, 1.f) : 0.f;
+                const float d = std::hypot(x - ax - t * dx, y - ay - t * dy) / r;
+                if (d < 1.f) m[x - area.x] = std::max(m[x - area.x], 1.f - smoothstep(0.55f, 1.f, d));
+            }
+        }
+    }
+    Patch before;
+    before.area = area;
+    for (int c = 0; c < 3; ++c) {
+        before.pixels[c].resize(size_t(area.w) * area.h);
+        for (int y = 0; y < area.h; ++y) {
+            int16_t* o = result_[c].row(area.y + y) + area.x;
+            const int16_t* b = brush_[c].row(area.y + y) + area.x;
+            const float* m = mask.row(y);
+            std::copy(o, o + area.w, before.pixels[c].begin() + size_t(y) * area.w);
+            for (int x = 0; x < area.w; ++x) o[x] = int16_t(std::lround(o[x] + m[x] * (b[x] - o[x])));
+        }
+    }
+    undo_.push_back(std::move(before));
+    if (undo_.size() > 20) undo_.erase(undo_.begin());
+}
+
+bool Stacker::undoPaint() {
+    if (undo_.empty()) return false;
+    const Patch& p = undo_.back();
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < p.area.h; ++y)
+            std::copy(p.pixels[c].begin() + size_t(y) * p.area.w, p.pixels[c].begin() + size_t(y + 1) * p.area.w,
+                      result_[c].row(p.area.y + y) + p.area.x);
+    undo_.pop_back();
+    return true;
 }
 
 }  // namespace fstack

@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hirojbagde8.focusstackpro.ui.AppTheme
 import io.github.hirojbagde8.focusstackpro.ui.CameraScreen
+import io.github.hirojbagde8.focusstackpro.ui.EditorScreen
 import io.github.hirojbagde8.focusstackpro.ui.Ink
 import io.github.hirojbagde8.focusstackpro.ui.LibraryScreen
 import io.github.hirojbagde8.focusstackpro.ui.MessageHost
@@ -43,10 +44,11 @@ class MainActivity : ComponentActivity() {
                         Screen.Camera -> CameraScreen(model)
                         Screen.Library -> LibraryScreen(model)
                         is Screen.Result -> ResultScreen(model)
+                        Screen.Edit -> EditorScreen(model)
                     }
                     MessageHost(model)
                 }
-                BackHandler(enabled = screen != Screen.Camera) { model.showCamera() }
+                BackHandler(enabled = screen != Screen.Camera && screen != Screen.Edit) { model.showCamera() }
             }
         }
     }

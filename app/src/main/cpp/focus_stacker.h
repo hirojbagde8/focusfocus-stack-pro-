@@ -5,8 +5,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
+
+#include "image_ops.h"
 
 namespace fstack {
 
@@ -21,6 +22,7 @@ struct Options {
     int radius = 4;      // 1..16, size of the neighbourhood used to judge sharpness
     int smoothing = 2;   // 0..10, smoothness of the depth map
     bool align = true;
+    int anchor = -1;     // frame the others are lined up with; -1 picks the one that needs least cropping
     bool matchExposure = true;
     int threads = 0;     // 0 = pick automatically
 };
@@ -49,20 +51,6 @@ struct Finish {
 
 struct Rect { int x = 0, y = 0, w = 0, h = 0; };
 
-template <class T>
-struct Plane {
-    int w = 0, h = 0;
-    std::unique_ptr<T[]> d;
-    Plane() = default;
-    Plane(int w_, int h_) : w(w_), h(h_), d(new T[size_t(w_) * h_]) {}
-    T* row(int y) { return d.get() + size_t(y) * w; }
-    const T* row(int y) const { return d.get() + size_t(y) * w; }
-    size_t size() const { return size_t(w) * h; }
-    void fill(T v) { for (size_t i = 0, n = size(); i < n; ++i) d[i] = v; }
-    void reset() { w = h = 0; d.reset(); }
-    bool empty() const { return !d; }
-};
-
 using Plane3 = std::array<Plane<int16_t>, 3>;
 
 class Stacker {
@@ -90,9 +78,19 @@ public:
     int sharpestFrame() const { return sharpest_; }
     void render(uint8_t* rgba, size_t stride, int rotation, const Finish& finish) const;
     void renderDepth(uint8_t* rgba, size_t stride, int rotation) const;
+    // The depth map as plain grey: 0 is the nearest frame, 255 the farthest.
+    void renderDepthGrey(uint8_t* rgba, size_t stride, int rotation) const;
     // One original frame, aligned and cropped like the result, for before/after comparison.
     void renderFrame(int index, const uint8_t* rgba, int w, int h, size_t stride,
                      uint8_t* out, size_t outStride, int rotation) const;
+
+    // Repair by hand: copies parts of one original frame into the result along a brush stroke.
+    void loadBrush(int index, const uint8_t* rgba, int w, int h, size_t stride);
+    int brushFrame() const { return brushFrame_; }
+    // xy holds count points in the upright picture (0..1); radius is a share of its shorter side.
+    void paint(const float* xy, int count, float radius, int rotation);
+    bool undoPaint();
+    int paintCount() const { return int(undo_.size()); }
 
     const std::vector<Homography>& transforms() const { return toFrame_; }
 
@@ -113,6 +111,8 @@ private:
         Plane<float> weight;   // running sum of weights
         float noise = 0;
     };
+
+    struct Patch { Rect area; std::array<std::vector<int16_t>, 3> pixels; };
 
     void computeCrop();
     void analyseFrame(int index, const uint8_t* rgba, int w, int h, size_t stride);
@@ -150,6 +150,9 @@ private:
     std::vector<Level> levels_;
     Plane3 result_;                                // fixed point, 64 units per 8-bit step
     Plane<float> resultWeight_;
+    Plane3 brush_;
+    int brushFrame_ = -1;
+    std::vector<Patch> undo_;
 };
 
 }  // namespace fstack

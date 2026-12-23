@@ -99,7 +99,7 @@ fun LibraryScreen(model: AppViewModel) {
 
 @Composable
 fun rememberThumbnail(stack: Stack?, size: Int): ImageBitmap? {
-    val file = stack?.let { if (it.result.exists()) it.result else it.frames.getOrNull(it.frames.size / 2) }
+    val file = stack?.let { if (it.picture.exists()) it.picture else it.frames.getOrNull(it.frames.size / 2) }
     val image by produceState<ImageBitmap?>(null, file, file?.lastModified()) {
         value = file?.let { withContext(Dispatchers.IO) { loadThumbnail(it, size)?.asImageBitmap() } }
     }

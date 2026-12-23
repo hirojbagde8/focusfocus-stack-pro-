@@ -3,8 +3,10 @@
 
 #include <cstring>
 #include <new>
+#include <vector>
 
 #include "focus_stacker.h"
+#include "photo_editor.h"
 #include "preview_analysis.h"
 
 using fstack::Stacker;
@@ -56,7 +58,7 @@ inline Stacker* stacker(jlong h) { return reinterpret_cast<Stacker*>(h); }
 #define NATIVE(ret, name) extern "C" JNIEXPORT ret JNICALL Java_io_github_hirojbagde8_focusstackpro_stack_NativeStacker_##name
 
 NATIVE(jlong, create)(JNIEnv* env, jclass, jint frames, jint width, jint height, jint method, jint radius,
-                      jint smoothing, jboolean align, jboolean matchExposure) {
+                      jint smoothing, jboolean align, jint anchor, jboolean matchExposure) {
     Stacker* s = nullptr;
     guarded(env, [&] {
         fstack::Options o;
@@ -64,6 +66,7 @@ NATIVE(jlong, create)(JNIEnv* env, jclass, jint frames, jint width, jint height,
         o.radius = radius;
         o.smoothing = smoothing;
         o.align = align;
+        o.anchor = anchor;
         o.matchExposure = matchExposure;
         s = new Stacker(o, frames, width, height);
     });
@@ -118,7 +121,7 @@ NATIVE(void, render)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint rot
 NATIVE(jboolean, isUsed)(JNIEnv*, jclass, jlong handle, jint index) { return stacker(handle)->isUsed(index) ? JNI_TRUE : JNI_FALSE; }
 NATIVE(jint, sharpestFrame)(JNIEnv*, jclass, jlong handle) { return stacker(handle)->sharpestFrame(); }
 
-NATIVE(void, renderDepth)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint rotation) {
+NATIVE(void, renderDepth)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint rotation, jboolean grey) {
     LockedBitmap b(env, bitmap);
     if (!usable(env, b)) return;
     const Stacker* s = stacker(handle);
@@ -128,8 +131,28 @@ NATIVE(void, renderDepth)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jin
         raise(env, "java/lang/IllegalArgumentException", "Depth bitmap has the wrong size");
         return;
     }
-    guarded(env, [&] { s->renderDepth(b.pixels, b.info.stride, rotation); });
+    guarded(env, [&] {
+        if (grey) s->renderDepthGrey(b.pixels, b.info.stride, rotation);
+        else s->renderDepth(b.pixels, b.info.stride, rotation);
+    });
 }
+
+// ---------------------------------------------------------------- repair brush
+
+NATIVE(void, loadBrush)(JNIEnv* env, jclass, jlong handle, jint index, jobject frame) {
+    LockedBitmap f(env, frame);
+    if (!usable(env, f)) return;
+    guarded(env, [&] { stacker(handle)->loadBrush(index, f.pixels, int(f.info.width), int(f.info.height), f.info.stride); });
+}
+
+NATIVE(void, paint)(JNIEnv* env, jclass, jlong handle, jfloatArray points, jfloat radius, jint rotation) {
+    const jsize n = env->GetArrayLength(points);
+    std::vector<float> xy(n);
+    env->GetFloatArrayRegion(points, 0, n, xy.data());
+    guarded(env, [&] { stacker(handle)->paint(xy.data(), n / 2, radius, rotation); });
+}
+
+NATIVE(jboolean, undoPaint)(JNIEnv*, jclass, jlong handle) { return stacker(handle)->undoPaint() ? JNI_TRUE : JNI_FALSE; }
 
 NATIVE(void, renderFrame)(JNIEnv* env, jclass, jlong handle, jint index, jobject frame, jobject out, jint rotation) {
     LockedBitmap f(env, frame), o(env, out);
@@ -148,7 +171,7 @@ NATIVE(void, renderFrame)(JNIEnv* env, jclass, jlong handle, jint index, jobject
 }
 
 NATIVE(void, analysePreview)(JNIEnv* env, jclass, jobject luma, jint width, jint height, jint stride, jint rotation,
-                             jboolean mirror, jint threshold, jint colour, jobject overlay, jintArray histogram,
+                             jboolean mirror, jint threshold, jint colour, jboolean zebra, jobject overlay, jintArray histogram,
                              jfloatArray tiles) {
     const auto* y = static_cast<const uint8_t*>(env->GetDirectBufferAddress(luma));
     const jlong capacity = env->GetDirectBufferCapacity(luma);
@@ -160,7 +183,7 @@ NATIVE(void, analysePreview)(JNIEnv* env, jclass, jobject luma, jint width, jint
                       int(b.info.height) == (turned ? width : height);
     int32_t bins[fstack::kHistogramBins];
     float sharp[fstack::kTilesX * fstack::kTilesY];
-    fstack::analysePreview(y, width, height, size_t(stride), rotation, mirror, threshold, uint32_t(colour),
+    fstack::analysePreview(y, width, height, size_t(stride), rotation, mirror, threshold, uint32_t(colour), zebra,
                            draw ? reinterpret_cast<uint32_t*>(b.pixels) : nullptr, b.info.stride / 4, bins, sharp);
     env->SetIntArrayRegion(histogram, 0, fstack::kHistogramBins, bins);
     env->SetFloatArrayRegion(tiles, 0, fstack::kTilesX * fstack::kTilesY, sharp);
@@ -190,4 +213,60 @@ NATIVE(jboolean, toNv21)(JNIEnv* env, jclass, jobject yb, jint yStride, jobject 
     }
     env->ReleasePrimitiveArrayCritical(out, o, 0);
     return JNI_TRUE;
+}
+
+// ---------------------------------------------------------------- photo editor
+
+#define EDITOR(ret, name) extern "C" JNIEXPORT ret JNICALL Java_io_github_hirojbagde8_focusstackpro_edit_NativeEditor_##name
+
+namespace {
+fstack::Picture picture(const LockedBitmap& b) { return {b.pixels, int(b.info.width), int(b.info.height), b.info.stride}; }
+}
+
+EDITOR(jint, adjustmentCount)(JNIEnv*, jclass) { return fstack::kAdjustmentCount; }
+
+EDITOR(void, adjust)(JNIEnv* env, jclass, jobject src, jobject depth, jfloatArray settings, jfloat scale, jobject dst) {
+    LockedBitmap s(env, src), d(env, depth), o(env, dst);
+    if (!usable(env, s) || !usable(env, o)) return;
+    if (s.info.width != o.info.width || s.info.height != o.info.height || env->GetArrayLength(settings) != fstack::kAdjustmentCount) {
+        raise(env, "java/lang/IllegalArgumentException", "Sizes do not match");
+        return;
+    }
+    fstack::Adjustments a;
+    env->GetFloatArrayRegion(settings, 0, fstack::kAdjustmentCount, reinterpret_cast<jfloat*>(&a));
+    guarded(env, [&] { fstack::adjust(picture(s), d.pixels ? picture(d) : fstack::Picture{}, a, scale, picture(o)); });
+}
+
+EDITOR(jfloatArray, suggest)(JNIEnv* env, jclass, jobject src) {
+    LockedBitmap s(env, src);
+    if (!usable(env, s)) return nullptr;
+    float out[9] = {};
+    guarded(env, [&] { fstack::suggest(picture(s), out); });
+    jfloatArray result = env->NewFloatArray(9);
+    if (result) env->SetFloatArrayRegion(result, 0, 9, out);
+    return result;
+}
+
+EDITOR(jfloatArray, findPatch)(JNIEnv* env, jclass, jobject src, jfloat x, jfloat y, jfloat radius) {
+    LockedBitmap s(env, src);
+    if (!usable(env, s)) return nullptr;
+    float from[2] = {x, y};
+    guarded(env, [&] { fstack::findPatch(picture(s), x, y, radius, from[0], from[1]); });
+    jfloatArray result = env->NewFloatArray(2);
+    if (result) env->SetFloatArrayRegion(result, 0, 2, from);
+    return result;
+}
+
+EDITOR(void, heal)(JNIEnv* env, jclass, jobject bitmap, jfloat x, jfloat y, jfloat radius, jfloat fromX, jfloat fromY) {
+    LockedBitmap b(env, bitmap);
+    if (!usable(env, b)) return;
+    guarded(env, [&] { fstack::heal(picture(b), x, y, radius, fromX, fromY); });
+}
+
+EDITOR(void, transform)(JNIEnv* env, jclass, jobject src, jobject dst, jdoubleArray matrix) {
+    LockedBitmap s(env, src), o(env, dst);
+    if (!usable(env, s) || !usable(env, o) || env->GetArrayLength(matrix) != 6) return;
+    double m[6];
+    env->GetDoubleArrayRegion(matrix, 0, 6, m);
+    guarded(env, [&] { fstack::transform(picture(s), picture(o), m); });
 }
