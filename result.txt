@@ -1,0 +1,9 @@
+
+io.github.hirojbagde8.focusstackpro.AppFlowTest:.....
+io.github.hirojbagde8.focusstackpro.StackEngineTest:...
+
+Time: 202.773
+
+OK (8 tests)
+
+
