@@ -10,10 +10,10 @@ android {
 
     defaultConfig {
         applicationId = "io.github.hirojbagde8.focusstackpro"
-        minSdk = 26
-        targetSdk = 36
+        minSdk = 29
+        targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "1.0.0"
+        versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {

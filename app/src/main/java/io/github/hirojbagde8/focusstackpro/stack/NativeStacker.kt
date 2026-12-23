@@ -1,0 +1,35 @@
+package io.github.hirojbagde8.focusstackpro.stack
+
+import android.graphics.Bitmap
+import java.nio.ByteBuffer
+
+/** Thin binding to the C++ engine in `src/main/cpp`. Use [StackEngine] instead of calling this directly. */
+internal object NativeStacker {
+    const val HISTOGRAM_BINS = 64
+    const val TILES = 12 * 9
+
+    init {
+        System.loadLibrary("focusstack")
+    }
+
+    @JvmStatic external fun create(
+        frames: Int, width: Int, height: Int, method: Int, radius: Int, smoothing: Int,
+        align: Boolean, matchExposure: Boolean,
+    ): Long
+
+    @JvmStatic external fun destroy(handle: Long)
+    @JvmStatic external fun addAlignmentFrame(handle: Long, bitmap: Bitmap): Boolean
+    @JvmStatic external fun finishAlignment(handle: Long)
+    @JvmStatic external fun addFrame(handle: Long, pass: Int, index: Int, bitmap: Bitmap)
+    @JvmStatic external fun finishPass(handle: Long, pass: Int)
+    @JvmStatic external fun outputWidth(handle: Long): Int
+    @JvmStatic external fun outputHeight(handle: Long): Int
+    @JvmStatic external fun render(handle: Long, bitmap: Bitmap, rotation: Int, sharpness: Float, clarity: Float)
+    @JvmStatic external fun renderDepth(handle: Long, bitmap: Bitmap, rotation: Int)
+    @JvmStatic external fun renderFrame(handle: Long, index: Int, frame: Bitmap, out: Bitmap, rotation: Int)
+
+    @JvmStatic external fun analysePreview(
+        luma: ByteBuffer, width: Int, height: Int, stride: Int, rotation: Int, mirror: Boolean,
+        threshold: Int, colour: Int, overlay: Bitmap?, histogram: IntArray, tiles: FloatArray,
+    )
+}

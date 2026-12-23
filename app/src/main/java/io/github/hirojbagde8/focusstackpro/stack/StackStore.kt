@@ -1,0 +1,193 @@
+package io.github.hirojbagde8.focusstackpro.stack
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/** One bracket on disk: its frames, how they were taken, and the latest result. */
+data class Stack(
+    val dir: File,
+    val createdAt: Long,
+    val imported: Boolean,
+    val notes: String,
+    val frames: List<File>,
+) {
+    val id: String get() = dir.name
+    val result: File get() = File(dir, "result.jpg")
+    val title: String get() = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(Date(createdAt))
+}
+
+class StackStore(private val context: Context) {
+    private val root = File(context.filesDir, "stacks").apply { mkdirs() }
+
+    /** Creates an empty stack directory. It shows up in [list] once [finish] has run. */
+    fun begin(): File {
+        val base = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        var dir = File(root, base)
+        var k = 2
+        while (dir.exists()) dir = File(root, "${base}_${k++}")
+        dir.mkdirs()
+        return dir
+    }
+
+    fun frameFile(dir: File, index: Int, extension: String = "jpg") =
+        File(dir, String.format(Locale.US, "frame_%03d.%s", index + 1, extension))
+
+    fun finish(dir: File, imported: Boolean, notes: String): Stack {
+        val json = JSONObject()
+            .put("createdAt", System.currentTimeMillis())
+            .put("imported", imported)
+            .put("notes", notes)
+        File(dir, META).writeText(json.toString())
+        return requireNotNull(read(dir))
+    }
+
+    fun list(): List<Stack> =
+        root.listFiles().orEmpty().mapNotNull(::read).sortedByDescending { it.createdAt }
+
+    fun find(id: String): Stack? = read(File(root, id))
+
+    fun delete(stack: Stack) {
+        stack.dir.deleteRecursively()
+    }
+
+    /** Removes brackets that were interrupted before they were complete. */
+    fun removeUnfinished() {
+        root.listFiles().orEmpty().filter { !File(it, META).exists() }.forEach { it.deleteRecursively() }
+    }
+
+    private fun read(dir: File): Stack? {
+        val meta = File(dir, META)
+        if (!meta.exists()) return null
+        val json = runCatching { JSONObject(meta.readText()) }.getOrNull() ?: return null
+        val frames = dir.listFiles().orEmpty().filter { it.name.startsWith("frame_") }.sortedBy { it.name }
+        return Stack(dir, json.optLong("createdAt"), json.optBoolean("imported"), json.optString("notes"), frames)
+    }
+
+    /** Copies pictures into a new stack, in the order they were taken. */
+    suspend fun import(uris: List<Uri>, onProgress: (Int) -> Unit): Stack = withContext(Dispatchers.IO) {
+        val dir = begin()
+        try {
+            val copied = uris.mapIndexed { i, uri ->
+                val file = File(dir, "import_$i")
+                context.contentResolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "One of the pictures could not be opened" }
+                    file.outputStream().use { input.copyTo(it) }
+                }
+                onProgress(i + 1)
+                file
+            }
+            val bounds = copied.map { file ->
+                BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    .also { BitmapFactory.decodeFile(file.path, it) }
+            }
+            require(bounds.all { it.outWidth > 0 }) { "One of the pictures is in a format Android cannot read" }
+            require(bounds.all { it.outWidth == bounds[0].outWidth && it.outHeight == bounds[0].outHeight }) {
+                "All the pictures must be the same size and orientation"
+            }
+            val times = copied.map(::takenAt)
+            val order = if (times.all { it != null } && times.toSet().size > 1) {
+                copied.indices.sortedBy { times[it] }
+            } else {
+                copied.indices.toList()
+            }
+            order.forEachIndexed { position, source ->
+                val extension = bounds[source].outMimeType?.substringAfter('/')?.replace("jpeg", "jpg") ?: "jpg"
+                check(copied[source].renameTo(frameFile(dir, position, extension)))
+            }
+            finish(dir, imported = true, notes = "${uris.size} imported pictures")
+        } catch (t: Throwable) {
+            dir.deleteRecursively()
+            throw t
+        }
+    }
+
+    private fun takenAt(file: File): String? = runCatching {
+        val exif = ExifInterface(file)
+        val time = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+            ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+        val fraction = exif.getAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL).orEmpty()
+        time?.let { "$it.${fraction.padEnd(6, '0')}" }
+    }.getOrNull()
+
+    suspend fun saveResult(stack: Stack, bitmap: Bitmap) = withContext(Dispatchers.IO) {
+        val temp = File(stack.dir, "result.tmp")
+        temp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 100, it) }
+        copyExif(stack, temp)
+        temp.renameTo(stack.result)
+    }
+
+    private fun copyExif(stack: Stack, target: File) = runCatching {
+        val from = ExifInterface(stack.frames[stack.frames.size / 2])
+        val to = ExifInterface(target)
+        for (tag in KEPT_TAGS) from.getAttribute(tag)?.let { to.setAttribute(tag, it) }
+        to.setAttribute(ExifInterface.TAG_SOFTWARE, "Focus Stack Pro")
+        to.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Focus stack of ${stack.frames.size} frames")
+        to.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+        to.saveAttributes()
+    }
+
+    /** Puts a finished picture in the phone's gallery and returns its address there. */
+    suspend fun exportJpeg(stack: Stack): Uri = export("stack_${stack.id}.jpg", "image/jpeg") { out ->
+        stack.result.inputStream().use { it.copyTo(out) }
+    }
+
+    suspend fun exportPng(stack: Stack, bitmap: Bitmap): Uri = export("stack_${stack.id}.png", "image/png") { out ->
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+    }
+
+    suspend fun exportFrames(stack: Stack, onProgress: (Int) -> Unit) {
+        stack.frames.forEachIndexed { i, frame ->
+            val type = if (frame.extension == "jpg") "image/jpeg" else "image/${frame.extension}"
+            export("${stack.id}_${frame.name}", type, "/${stack.id}") { out -> frame.inputStream().use { it.copyTo(out) } }
+            onProgress(i + 1)
+        }
+    }
+
+    private suspend fun export(
+        name: String,
+        type: String,
+        folder: String = "",
+        write: (java.io.OutputStream) -> Unit,
+    ): Uri = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, type)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Focus Stack Pro$folder")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val uri = checkNotNull(resolver.insert(collection, values)) { "The gallery refused the picture" }
+        try {
+            checkNotNull(resolver.openOutputStream(uri)).use(write)
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            uri
+        } catch (t: Throwable) {
+            resolver.delete(uri, null, null)
+            throw t
+        }
+    }
+
+    private companion object {
+        const val META = "stack.json"
+        val KEPT_TAGS = listOf(
+            ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_DATETIME,
+            ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_F_NUMBER,
+            ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, ExifInterface.TAG_FOCAL_LENGTH,
+            ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, ExifInterface.TAG_LENS_MODEL,
+        )
+    }
+}
