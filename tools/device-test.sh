@@ -13,23 +13,31 @@ adb shell am instrument -w "$PKG.test/androidx.test.runner.AndroidJUnitRunner" |
 adb logcat -d > test-output/logcat.txt
 adb pull "/sdcard/Android/data/$PKG/files/test-output/." test-output/ || true
 grep -E "FocusStackTest|FocusStackPro|CameraController|AndroidRuntime" test-output/logcat.txt | tail -80
-grep -q "^OK (" test-output/result.txt || exit 1
+if ! grep -q "^OK (" test-output/result.txt; then
+  adb logcat -b crash -d | tail -80
+  exit 1
+fi
 
 # The release build is shrunk, so check that exact file too: open it and take a bracket with the volume key.
 adb uninstall "$PKG.test"; adb uninstall "$PKG"
 adb install -g "$DIR/FocusStackPro.apk" || exit 1
 adb logcat -b all -c
-adb shell am start -W -n "$PKG/.MainActivity"
-sleep 8
-adb shell input keyevent KEYCODE_VOLUME_DOWN
-for _ in $(seq 60); do
-  sleep 3
-  if adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 && adb shell cat /sdcard/ui.xml | grep -q "Stack again"; then found=1; break; fi
+for round in 1 2 3 4 5; do
+  adb shell am start -W -n "$PKG/.MainActivity" > /dev/null
+  sleep 7
+  adb shell input keyevent KEYCODE_VOLUME_DOWN
+  found=
+  for _ in $(seq 40); do
+    sleep 3
+    if adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 && adb shell cat /sdcard/ui.xml | grep -q "Stack again"; then found=1; break; fi
+  done
+  adb exec-out screencap -p > test-output/release_build.png
+  if [ -z "$found" ] || [ -n "$(adb logcat -b crash -d | grep "$PKG")" ]; then
+    adb logcat -b crash -d | tail -80
+    adb logcat -d | grep -E "FocusStackPro|CameraController|focusstackpro.*(died|killed|crash)" | tail -30
+    echo "The release build failed in round $round"
+    exit 1
+  fi
+  echo "Release build finished stack $round"
+  adb shell am force-stop "$PKG"
 done
-adb exec-out screencap -p > test-output/release_build.png
-adb logcat -d > test-output/logcat-release.txt
-adb logcat -b crash -d | tail -60
-grep -E "FocusStackPro|CameraController|focusstackpro.*(died|killed|crash)" test-output/logcat-release.txt | tail -30
-if [ -z "${found:-}" ]; then echo "The release build did not finish a stack"; exit 1; fi
-if grep -q "FATAL EXCEPTION" test-output/logcat-release.txt; then exit 1; fi
-echo "Release build finished a stack"
