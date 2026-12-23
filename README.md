@@ -1,29 +1,37 @@
 # Focus Stack Pro
 
-An Android camera for focus stacking. It takes a series of photos at different focus distances, then merges
+An Android camera for macro focus stacking. It takes a series of photos at different focus distances, then merges
 the sharp part of each into one picture that is in focus from front to back. Everything runs on the phone.
 
 **[Download the APK](https://github.com/hirojbagde8/focusfocus-stack-pro-/raw/download/FocusStackPro.apk)** · 3.5 MB · Android 10 or newer
 
 Open the file on your phone, and allow installing from your browser or file manager when Android asks.
 
-| Camera | Stacked | Single shot | Depth map |
+| Camera | Phone camera | Stacked | Best single photo |
 |---|---|---|---|
-| ![Camera with manual controls](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/2_manual.webp) | ![Stacked result](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/6_result.webp) | ![One frame of the same bracket](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/7_single.webp) | ![Depth map](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/8_depth.webp) |
+| ![Camera with frame count beside the shutter](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/2_range.webp) | ![Photos from the phone's camera app, ready to stack](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/11_phone_photos.webp) | ![Stacked result](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/6_result.webp) | ![Sharpest frame of the same series](https://raw.githubusercontent.com/hirojbagde8/focusfocus-stack-pro-/screenshots/7_single.webp) |
 
-The camera picture shows the Android emulator's test scene. The circuit board is a real 7-frame bracket from
+The camera picture shows the Android emulator's test scene. The circuit board is a real 7-frame series from
 [PetteriAimonen/focus-stack](https://github.com/PetteriAimonen/focus-stack).
+
+## Three ways to shoot
+
+**Handheld** streams full-size frames while the lens steps through the subject, so a series takes seconds.
+
+**Tripod** takes one careful photo at a time at the lowest ISO, with a longer shutter to match. This gives the cleanest picture.
+
+**Phone camera** opens your phone's own camera app, with every lens and all of its processing. Take the series there
+with manual focus, come back, and the new photos are ready to stack. Use this when the phone keeps its macro lens to itself.
 
 ## Taking a stack
 
-1. Put the phone on a tripod or rest it on something solid, close to the subject.
-2. Tap the **nearest** part you want sharp, then **Set near**. Tap the **farthest** part, then **Set far**.
-   Or press **Find range** and let the app sweep the lens.
-3. Choose the number of **Frames**, from 2 to 150. On Auto, the app works out how many it takes to leave no soft gaps.
-4. Set ISO, shutter and white balance if you want them. The lowest ISO gives the cleanest result.
-5. Press the shutter, or a volume key, and hold still. Stacking starts by itself.
+1. Pick a lens and tap the subject.
+2. Choose the number of **frames** beside the shutter, from 2 to 200. 15 to 30 suits most close-ups.
+3. Press the shutter. The app measures where the subject begins and ends, then takes the series.
+   To decide that yourself, focus on each end and press **Set near** and **Set far**.
+4. Adjust light, sharpness, clarity, colour and noise, compare with the best single photo, and save.
 
-Exposure and white balance stay fixed for the whole series, even on Auto.
+Light matters most. In a dim room, turn on the light button or use Tripod.
 
 ## Stacking methods
 
@@ -33,13 +41,13 @@ Exposure and white balance stay fixed for the whole series, even on Auto.
 | **Depth map** | Smooth surfaces and exact colour. Pixels come straight from the sharpest frames |
 | **Pyramid** | Hair, bristles and edges that cross in front of each other |
 
-**Radius** sets how large an area is used to judge sharpness: small for fine texture, large for noisy pictures.
-**Smoothing** sets how even the depth map is.
+Frames that do not match the others, because of a bump or a stray photo, are left out automatically.
 
 ## Phone support
 
 Manual controls depend on what the maker allows other apps to use. If a control is not available, the app says so.
-A camera with a fixed lens, as many ultrawide and front cameras have, cannot take a bracket. You can still import one.
+A lens with fixed focus cannot take a series, and some phones hide their telephoto or macro lens from other apps.
+Use **Phone camera** for those. To report a problem, open the ⋮ menu and choose **Copy camera report**.
 
 ## Building
 

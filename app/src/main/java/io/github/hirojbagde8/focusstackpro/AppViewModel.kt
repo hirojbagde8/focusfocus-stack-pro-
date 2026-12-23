@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.hirojbagde8.focusstackpro.camera.BurstRefused
 import io.github.hirojbagde8.focusstackpro.camera.CameraController
 import io.github.hirojbagde8.focusstackpro.camera.FocusRange
 import io.github.hirojbagde8.focusstackpro.camera.Lens
@@ -121,6 +122,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Where the subject is in the viewfinder: the last place tapped, or the middle. */
     private var subject = 0.5f to 0.5f
+    /** Lenses that promised full-speed bursts and then failed to deliver one. */
+    private val slowLenses = HashSet(prefs.getStringSet("slowLenses", emptySet()).orEmpty())
     private var texture: SurfaceTexture? = null
     private var resumed = false
     private var captureJob: Job? = null
@@ -168,7 +171,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             camera.settings.update { it.copy(zoom = start?.zoom ?: 1f) }
         }
         val ui = bracket.value
-        ui.lens?.let { camera.connect(surface, Setup(it, ui.shooting, ui.pixels)) }
+        ui.lens?.let { camera.connect(surface, Setup(it, ui.shooting, ui.pixels, fast = it.key !in slowLenses)) }
     }
 
     fun setLens(lens: Lens) {
@@ -257,7 +260,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         captureJob = viewModelScope.launch {
             try {
                 val found = scan()
-                if (found == null) message.value = NOTHING_IN_FOCUS else bracket.update { it.copy(chosenRange = found) }
+                val lens = bracket.value.lens
+                when {
+                    found == null -> message.value = NOTHING_IN_FOCUS
+                    lens != null && tooClose(lens, found) -> message.value = tooCloseText(lens)
+                    else -> bracket.update { it.copy(chosenRange = found) }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -299,16 +307,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     delay(1000)
                 }
                 val range = ui.chosenRange ?: ui.lastRange ?: scan() ?: aroundFocus(lens).also { message.value = NOTHING_IN_FOCUS }
+                if (ui.chosenRange == null && tooClose(lens, range)) {
+                    message.value = tooCloseText(lens)
+                    return@launch
+                }
                 bracket.update { it.copy(lastRange = range, capture = CaptureUi(0, 0, total)) }
                 val taken = camera.bracket(
                     range.positions(total), ui.shooting, ui.settleMs.toLong(), rotation, { store.frameFile(dir, it) },
                 ) { n -> bracket.update { it.copy(capture = CaptureUi(0, n, total)) } }
+                if (taken < total) message.value = "The camera delivered $taken of $total frames"
                 val notes = listOf(
                     "$taken frames", "${Optics.distance(lens, range.near)} to ${Optics.distance(lens, range.far)}", lens.label,
                 ).joinToString(" · ")
                 saved = withContext(Dispatchers.IO) { store.finish(dir, imported = false, notes = notes) }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: BurstRefused) {
+                slowLenses += lens.key
+                prefs.edit { putStringSet("slowLenses", slowLenses.toSet()) }
+                message.value = "Switched to a mode that suits this phone better. Press the shutter again."
+                connectCamera()
             } catch (e: Exception) {
                 report(e)
             } finally {
@@ -317,6 +335,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             saved?.let { refreshLibrary(); open(it) }
         }
+    }
+
+    /** The best focus lies at the very end of the lens travel, so the subject is nearer than the lens can reach. */
+    private fun tooClose(lens: Lens, range: FocusRange) =
+        range.near >= lens.closest * 0.999f && range.far >= lens.closest * 0.89f
+
+    private fun tooCloseText(lens: Lens): String {
+        val reach = if (lens.calibrated) "It focuses from about ${Optics.distance(lens, lens.closest)}." else ""
+        return "Too close for this lens. $reach Move back a little and zoom in, or use Phone camera for macro."
     }
 
     /** A modest span around the current focus, for scenes too plain to measure. */

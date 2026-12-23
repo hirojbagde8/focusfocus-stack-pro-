@@ -92,7 +92,10 @@ data class PeakingOptions(val enabled: Boolean = true, val threshold: Int = 60, 
 enum class Shooting { Handheld, Tripod }
 
 /** How to set up the camera. A change of any of these restarts it. */
-data class Setup(val lens: Lens, val shooting: Shooting, val pixels: Long)
+data class Setup(val lens: Lens, val shooting: Shooting, val pixels: Long, val fast: Boolean = true)
+
+/** The phone accepted a burst but did not deliver it. */
+class BurstRefused : IllegalStateException("The camera did not deliver the burst")
 
 /** One analysed viewfinder frame. [overlay] marks in-focus edges and is already upright. */
 class ViewfinderFrame(val overlay: Bitmap?, val histogram: IntArray, val tiles: FloatArray, val timestamp: Long)
@@ -224,7 +227,7 @@ class CameraController(context: Context) {
 
     private suspend fun openSession(texture: SurfaceTexture, setup: Setup) {
         val lens = setup.lens
-        val burst = if (setup.shooting == Shooting.Handheld && lens.fastBurst) lens.burstSize(setup.pixels) else null
+        val burst = if (setup.shooting == Shooting.Handheld && lens.fastBurst && setup.fast) lens.burstSize(setup.pixels) else null
         val photo = lens.photoSize(setup.pixels)
         // Fastest arrangement first, then ones that every phone supports.
         val attempts = buildList {
@@ -241,7 +244,7 @@ class CameraController(context: Context) {
             val previewSize = lens.previewSize(size)
             texture.setDefaultBufferSize(previewSize.width, previewSize.height)
             val preview = Surface(texture)
-            val analysis = ImageReader.newInstance(analysisSize.width, analysisSize.height, ImageFormat.YUV_420_888, 2)
+            val analysis = ImageReader.newInstance(analysisSize.width, analysisSize.height, ImageFormat.YUV_420_888, 3)
             val photos = ImageReader.newInstance(size.width, size.height, format, if (format == ImageFormat.JPEG) 3 else 4)
             analysis.setOnImageAvailableListener({ analyse(it, lens) }, analysisHandler)
             photos.setOnImageAvailableListener({ receive(it) }, photoHandler)
@@ -422,10 +425,13 @@ class CameraController(context: Context) {
     private val overlays = arrayOfNulls<Bitmap>(3)
     private var overlayIndex = 0
     private val analysisLock = Any()
+    /** While set, no viewfinder frame is skipped and each one is handed over. */
+    @Volatile private var onAnalysis: ((ViewfinderFrame) -> Unit)? = null
 
     private fun analyse(reader: ImageReader, lens: Lens) = synchronized(analysisLock) {
+        val everyFrame = onAnalysis
         val image = try {
-            reader.acquireLatestImage()
+            if (everyFrame != null) reader.acquireNextImage() else reader.acquireLatestImage()
         } catch (_: IllegalStateException) {
             null
         }
@@ -449,7 +455,11 @@ class CameraController(context: Context) {
                 plane.buffer, image.width, image.height, plane.rowStride, rotation, lens.front,
                 options.threshold, abgr, overlay, histogram, tiles,
             )
-            if (session?.analysis === reader) _frame.value = ViewfinderFrame(overlay, histogram, tiles, image.timestamp)
+            if (session?.analysis === reader) {
+                val analysed = ViewfinderFrame(overlay, histogram, tiles, image.timestamp)
+                _frame.value = analysed
+                everyFrame?.invoke(analysed)
+            }
         }
     }
 
@@ -512,8 +522,12 @@ class CameraController(context: Context) {
         if (!lens.manualFocus) return@exclusive null
         val exposure = manualExposure(s)
         val steps = 21
-        val sharpness = Array(steps) { FloatArray(NativeStacker.TILES) }
         val positions = FocusRange(lens.closest, 0f).positions(steps)
+        val (sx, sy) = toSensor(lens, x, y)
+        sweep(s, positions, exposure, onProgress)?.let { return@exclusive rangeFrom(it, positions, sx, sy) }
+
+        // The quick way did not work on this phone: go one position at a time.
+        val sharpness = Array(steps) { FloatArray(NativeStacker.TILES) }
         for (i in 0 until steps) {
             val settled = moveLens(s, positions[i], exposure, first = i == 0)
             val since = settled?.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
@@ -521,8 +535,51 @@ class CameraController(context: Context) {
             view?.tiles?.copyInto(sharpness[i])
             onProgress((i + 1f) / steps)
         }
-        val (sx, sy) = toSensor(lens, x, y)
         rangeFrom(sharpness, positions, sx, sy)
+    }
+
+    /** Steps the lens through [positions] at full frame rate and measures sharpness at each, or null if frames went missing. */
+    private suspend fun sweep(
+        s: Session, positions: List<Float>, exposure: Exposure?, onProgress: (Float) -> Unit,
+    ): Array<FloatArray>? {
+        val travel = if (s.lens.exactFrames) 2 else 4
+        val order = ConcurrentHashMap<Long, Int>()
+        val measured = ConcurrentHashMap<Long, FloatArray>()
+        moveLens(s, positions[0], exposure, first = true)
+        onAnalysis = { measured[it.timestamp] = it.tiles }
+        try {
+            val callback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(c: CameraCaptureSession, r: CaptureRequest, timestamp: Long, number: Long) {
+                    (r.tag as? Shot)?.let {
+                        order[timestamp] = it.index
+                        onProgress((it.index + 1f) / positions.size)
+                    }
+                }
+            }
+            for (chunk in positions.withIndex().chunked(7)) {
+                s.capture.captureBurst(chunk.flatMap { (i, position) ->
+                    val request = build(s, CameraDevice.TEMPLATE_PREVIEW, exposure, position, lock = true)
+                    val moving = request.build()
+                    request.setTag(Shot(i))
+                    List(travel - 1) { moving } + request.build()
+                }, callback, handler)
+            }
+            repeat(s, build(s, CameraDevice.TEMPLATE_PREVIEW, exposure, positions.last(), lock = true))
+            withTimeoutOrNull(1500L + 90L * travel * positions.size) {
+                while (order.size < positions.size || order.keys.count { it in measured } < positions.size) delay(20)
+            }
+        } finally {
+            onAnalysis = null
+        }
+        val found = arrayOfNulls<FloatArray>(positions.size)
+        for ((time, index) in order) measured[time]?.let { found[index] = it }
+        val have = found.count { it != null }
+        Log.i(TAG, "Sweep measured $have of ${positions.size} positions")
+        if (have < positions.size * 0.8f) return null
+        // A gap borrows from its nearest neighbour.
+        return Array(positions.size) { i ->
+            found[i] ?: found.indices.filter { found[it] != null }.minBy { abs(it - i) }.let { found[it]!! }
+        }
     }
 
     /** Moves the lens and waits until it has arrived. Returns the first settled result. */
@@ -720,7 +777,7 @@ class CameraController(context: Context) {
         onPhoto = null
         val count = saved.get()
         Log.i(TAG, "Burst saved $count of ${positions.size} ${if (yuv) "YUV" else "JPEG"} frames")
-        check(count >= 2) { "The camera delivered too few frames. Try Tripod mode." }
+        if (count < max(2, positions.size / 3)) throw BurstRefused()
         count
     }
 
