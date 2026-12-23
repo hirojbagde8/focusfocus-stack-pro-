@@ -3,7 +3,9 @@
 An Android camera for focus stacking. It takes a series of photos at different focus distances, then merges
 the sharp part of each into one picture that is in focus from front to back. Everything runs on the phone.
 
-**[Download the APK](https://github.com/hirojbagde8/focusfocus-stack-pro-/releases/latest)** · Android 10 or newer
+**[Download the APK](https://github.com/hirojbagde8/focusfocus-stack-pro-/raw/download/FocusStackPro.apk)** · 3.5 MB · Android 10 or newer
+
+Open the file on your phone, and allow installing from your browser or file manager when Android asks.
 
 | Camera | Stacked | Single shot | Depth map |
 |---|---|---|---|
@@ -41,7 +43,8 @@ A camera with a fixed lens, as many ultrawide and front cameras have, cannot tak
 
 ## Building
 
-GitHub Actions builds the APK and tests it in an emulator on every push. Pushing a tag such as `v1.1.0` publishes a release.
+GitHub Actions builds the APK and tests it in an emulator on every push to `main`, then updates the download link above.
+Pushing a tag such as `v1.1.0` also publishes a GitHub release.
 To build it yourself, open the folder in Android Studio, or run `./gradlew :app:assembleRelease`.
 
 The checked-in `app/sideload.keystore` signs these builds so that a new APK can update an old one. It is public, so

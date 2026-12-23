@@ -13,8 +13,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        // Release builds are named after their tag, for example v1.2.0.
-        versionName = System.getenv("GITHUB_REF_NAME")?.takeIf { it.matches(Regex("v\\d.*")) }?.drop(1) ?: "dev"
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {

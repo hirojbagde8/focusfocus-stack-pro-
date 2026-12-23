@@ -92,6 +92,29 @@ jobs:
           git add -A && git commit -q -m "Screenshots from ${GITHUB_SHA::7}"
           git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" screenshots
 
+  download:
+    name: Update the download link
+    needs: [apk, device]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FocusStackPro
+          path: out
+      - name: Publish the tested APK
+        # The README links to this file. Its own branch keeps binaries out of the main history.
+        run: |
+          mkdir apk && cp out/FocusStackPro.apk apk/ && cd apk
+          sha256sum FocusStackPro.apk | tee FocusStackPro.apk.sha256
+          git init -q -b download
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -q -m "APK built from ${GITHUB_SHA::7}"
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" download
+
   release:
     name: Release
     needs: [apk, device]
