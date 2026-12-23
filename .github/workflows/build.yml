@@ -76,3 +76,16 @@ jobs:
         with:
           name: test-output
           path: test-output
+      - name: Publish screenshots
+        # The README shows these. They live on their own branch to keep the main history small.
+        if: always() && github.ref == 'refs/heads/main'
+        run: |
+          sudo apt-get install -y -q webp > /dev/null
+          mkdir shots && cd shots
+          for f in ../test-output/*.png; do cwebp -quiet -q 82 -resize 720 0 "$f" -o "$(basename "${f%.png}").webp"; done
+          cp ../test-output/*.jpg ../test-output/result.txt . || true
+          git init -q -b screenshots
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -q -m "Screenshots from ${GITHUB_SHA::7}"
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" screenshots
