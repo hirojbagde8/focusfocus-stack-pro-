@@ -102,12 +102,13 @@ class AppFlowTest {
 
         tap("Crop", byText = true)
         Thread.sleep(400)
-        val margin = 22 * InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
+        val margin = 38 * InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
         val shown = minOf((stage.width() - 2 * margin) / editor.width, (stage.height() - 2 * margin) / editor.height)
         val left = (stage.exactCenterX() - editor.width * shown / 2).toInt()
         val top = (stage.exactCenterY() - editor.height * shown / 2).toInt()
         device.swipe(left, top, left + (editor.width * shown * 0.25f).toInt(), top + (editor.height * shown * 0.2f).toInt(), 30)
         Thread.sleep(500)
+        Samples.screenshot("27_crop_drag")
         val frame = editor.state.value.edit.frame
         assertEquals(0.25f, frame.left, 0.03f)
         assertEquals(0.20f, frame.top, 0.03f)

@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -260,8 +261,10 @@ private fun Stage(editor: Editor, ui: EditorUi, touch: Touch, comparing: Boolean
         Modifier
             .fillMaxSize()
             .semantics { contentDescription = "Picture being edited" }
+            // A drag that starts near the side of the screen is meant for the picture, not for going back.
+            .then(if (touch == Touch.Look) Modifier else Modifier.systemGestureExclusion())
             .pointerInput(editor, touch) {
-                val margin = if (cropping) 22.dp.toPx() else 0f
+                val margin = if (cropping) CROP_MARGIN.toPx() else 0f
                 fun place() = Placement(editor, now.edit.frame, cropping, size, zoom, pan, margin)
                 awaitEachGesture {
                     val down = awaitFirstDown()
@@ -325,7 +328,7 @@ private fun Stage(editor: Editor, ui: EditorUi, touch: Touch, comparing: Boolean
                 }
             },
     ) {
-        val margin = if (cropping) 22.dp.toPx() else 0f
+        val margin = if (cropping) CROP_MARGIN.toPx() else 0f
         val view = IntSize(size.width.roundToInt(), size.height.roundToInt())
         val spot = Placement(editor, ui.edit.frame, cropping, view, zoom, pan, margin)
         val bitmap = if (comparing) editor.original else ui.picture?.bitmap ?: editor.original
@@ -357,6 +360,9 @@ private fun Editor.shape(frame: Frame): Float? {
         else -> frame.ratio.value!! * th / tw
     }
 }
+
+/** Keeps the crop handles clear of the strip where Android listens for its back swipe. */
+private val CROP_MARGIN = 38.dp
 
 private const val LEFT = 1
 private const val TOP = 2
