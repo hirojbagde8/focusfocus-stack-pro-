@@ -1,0 +1,18 @@
+name: Inspect
+on:
+  push:
+    branches: [stress-old]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51320438429 -R "$GITHUB_REPOSITORY" -n test-output -D t
+          ls -la t; wc -l t/logcat-release.txt; head -3 t/logcat-release.txt | cut -c1-200
+          echo "=== crash lines"; grep -nE "FATAL|Fatal signal|DEBUG  |tombstone|has died|lowmemorykiller|Killing [0-9]+|ANR in|Force (stop|finishing)|am_(crash|kill|proc_died)" t/logcat-release.txt | cut -c1-260 | head -80
+          echo "=== app"; grep -nE "focusstackpro|FocusStackPro|CameraController" t/logcat-release.txt | cut -c1-260 | head -120
