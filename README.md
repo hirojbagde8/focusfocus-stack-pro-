@@ -4,7 +4,7 @@ An Android camera for macro focus stacking. It takes a series of photos at diffe
 the sharp part of each into one picture that is in focus from front to back. Then you edit the picture in the same
 app. Everything runs on the phone.
 
-**[Download the APK](https://github.com/hirojbagde8/focusfocus-stack-pro-/raw/download/FocusStackPro.apk)** · 3.9 MB · Android 10 or newer
+**[Download the APK](https://github.com/hirojbagde8/focusfocus-stack-pro-/raw/download/FocusStackPro.apk)** · 4.2 MB · Android 10 or newer
 
 Open the file on your phone, and allow installing from your browser or file manager when Android asks.
 
