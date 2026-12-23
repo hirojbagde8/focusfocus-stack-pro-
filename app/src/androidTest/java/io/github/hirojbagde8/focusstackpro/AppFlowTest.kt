@@ -32,6 +32,7 @@ import java.io.File
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.abs
 
 /** Walks through the app the way a person would, with the emulator's camera. */
 @RunWith(AndroidJUnit4::class)
@@ -82,17 +83,20 @@ class AppFlowTest {
         device.swipe(x(0.3f), y(0.4f), x(0.5f), y(0.4f), 30)
         waitFor("repair by finger") { editor.state.value.repairs == 1 && editor.state.value.busy == null }
         val after = editor.original
-        fun changed(cx: Float, cy: Float): Int {
-            var n = 0
-            for (dy in -6..6) for (dx in -6..6) {
-                val px = (cx * before.width).toInt() + dx
-                val py = (cy * before.height).toInt() + dy
-                if (before.getPixel(px, py) != after.getPixel(px, py)) n++
+        // The largest change of any colour in a small square, out of 255.
+        fun change(cx: Float, cy: Float) = (-6..6).maxOf { dy ->
+            (-6..6).maxOf { dx ->
+                val p = before.getPixel((cx * before.width).toInt() + dx, (cy * before.height).toInt() + dy)
+                val q = after.getPixel((cx * before.width).toInt() + dx, (cy * before.height).toInt() + dy)
+                listOf(0, 8, 16).maxOf { abs((p shr it and 255) - (q shr it and 255)) }
             }
-            return n
         }
-        assertTrue("changed under the stroke", changed(0.4f, 0.4f) > 100)
-        assertEquals("untouched elsewhere", 0, changed(0.4f, 0.7f) + changed(0.8f, 0.4f))
+        val under = change(0.4f, 0.4f)
+        val elsewhere = maxOf(change(0.4f, 0.7f), change(0.8f, 0.4f))
+        Log.i("FocusStackTest", "repair by finger: changed $under under the stroke, $elsewhere elsewhere")
+        assertTrue("changed under the stroke", under > 12)
+        // The automatic tone looks at the whole picture, so a repair may shift the rest by a rounding step.
+        assertTrue("untouched elsewhere", elsewhere <= 1)
         scenario.onActivity { editor.undoRepair() }
         waitFor("repair undone") { editor.state.value.repairs == 0 && editor.state.value.busy == null }
 
