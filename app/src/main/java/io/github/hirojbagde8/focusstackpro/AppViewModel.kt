@@ -122,6 +122,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Where the subject is in the viewfinder: the last place tapped, or the middle. */
     private var subject = 0.5f to 0.5f
+    private var warnedClose = false
     /** Lenses that promised full-speed bursts and then failed to deliver one. */
     private val slowLenses = HashSet(prefs.getStringSet("slowLenses", emptySet()).orEmpty())
     private var texture: SurfaceTexture? = null
@@ -177,6 +178,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setLens(lens: Lens) {
         if (lens.key == bracket.value.lens?.key || captureJob?.isActive == true) return
         subject = 0.5f to 0.5f
+        warnedClose = false
         camera.settings.update { it.copy(focus = null, iso = null, shutterNs = null, ev = 0, zoom = lens.zoom) }
         bracket.update { it.copy(lens = lens, chosenRange = null, lastRange = null) }
         connectCamera()
@@ -245,6 +247,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun focusAt(x: Float, y: Float) {
         if (captureJob?.isActive == true) return
         subject = x to y
+        warnedClose = false
         // A new subject needs its own range, unless near and far were set by hand.
         bracket.update { it.copy(lastRange = null) }
         viewModelScope.launch {
@@ -307,8 +310,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     delay(1000)
                 }
                 val range = ui.chosenRange ?: ui.lastRange ?: scan() ?: aroundFocus(lens).also { message.value = NOTHING_IN_FOCUS }
-                if (ui.chosenRange == null && tooClose(lens, range)) {
-                    message.value = tooCloseText(lens)
+                if (ui.chosenRange == null && tooClose(lens, range) && !warnedClose) {
+                    warnedClose = true
+                    message.value = tooCloseText(lens) + " Press again to shoot anyway."
                     return@launch
                 }
                 bracket.update { it.copy(lastRange = range, capture = CaptureUi(0, 0, total)) }

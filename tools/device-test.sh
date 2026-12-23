@@ -5,6 +5,8 @@ set -u
 DIR=${1:?folder with the APKs}
 PKG=io.github.hirojbagde8.focusstackpro
 mkdir -p test-output
+# A slow emulator's home screen can hang and put a system message over the app, which swallows key presses.
+adb shell settings put global hide_error_dialogs 1
 
 adb install -r -g "$DIR/app-debug.apk"
 adb install -r -g "$DIR/app-debug-androidTest.apk"
