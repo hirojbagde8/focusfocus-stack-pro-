@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -42,10 +41,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,7 +62,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -181,94 +181,94 @@ private fun Working(progress: StackProgress, onCancel: () -> Unit) = Column(
 
 @Composable
 private fun Panel(model: AppViewModel, ui: ResultUi, stacking: Boolean) = Column(
-    Modifier.fillMaxWidth().background(Ink.Panel)
-        .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.46f).dp),
+    Modifier.fillMaxWidth().background(Ink.Panel),
 ) {
-    Column(
-        Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        val adjustable = model.canAdjust && !stacking
+    if (stacking) return@Column
+    val adjustable = model.canAdjust
+    var tab by rememberSaveable(adjustable) { mutableIntStateOf(if (adjustable || ui.stacked == null) 0 else 1) }
+    Column(Modifier.padding(horizontal = 16.dp).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (adjustable) {
-            Segments(
-                listOf("Stacked", "Single shot", "Depth"), ui.view.ordinal,
-            ) { model.setView(ResultView.entries[it]) }
-            Setting("Sharpness", ui.finish.sharpness, 0f..1f, "${(ui.finish.sharpness * 100).roundToInt()}") {
-                model.setFinish(ui.finish.copy(sharpness = it))
-            }
-            Setting("Clarity", ui.finish.clarity, 0f..1f, "${(ui.finish.clarity * 100).roundToInt()}") {
-                model.setFinish(ui.finish.copy(clarity = it))
-            }
+            Segments(listOf("Stacked", "Best single", "Depth"), ui.view.ordinal) { model.setView(ResultView.entries[it]) }
         }
-        if (!stacking) {
-            if (!adjustable && ui.stacked != null) {
-                Text("Stack again to change sharpness or compare with a single shot.", style = Type.Small)
-            }
-            val options = ui.options
-            Segments(StackMethod.entries.map { it.title }, options.method.ordinal) {
-                model.setOptions(options.copy(method = StackMethod.entries[it]))
-            }
-            Text(options.method.summary, style = Type.Small)
-            Setting("Radius", options.radius.toFloat(), 1f..16f, "${options.radius}", steps = 14) {
-                model.setOptions(options.copy(radius = it.roundToInt()))
-            }
-            Setting("Smoothing", options.smoothing.toFloat(), 0f..10f, "${options.smoothing}", steps = 9) {
-                model.setOptions(options.copy(smoothing = it.roundToInt()))
-            }
-            Text("Frames to use. Tap one to leave it out.", style = Type.Small)
-            Filmstrip(model, ui)
-            if (ui.unaligned > 0) {
+        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            listOf("Look", "Method", "Frames").forEachIndexed { i, name ->
                 Text(
-                    "${ui.unaligned} frames could not be lined up. Leaving them out may help.",
-                    style = Type.Small, color = Ink.Danger,
+                    name, Modifier.clickable(role = Role.Tab) { tab = i }.padding(vertical = 8.dp),
+                    style = Type.Value, color = if (tab == i) Ink.Accent else Ink.Muted,
                 )
             }
         }
     }
-    if (!stacking) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            val enough = ui.stack.frames.size - ui.excluded.size >= 2
-            val fresh = ui.stacked == null || ui.needsRestack
-            PillButton(
-                if (ui.stacked == null) "Stack" else "Stack again", Modifier.weight(1f), filled = fresh,
-                enabled = enough, icon = Icons.Layers,
-            ) { model.restack() }
-            PillButton(
-                if (ui.saving) "Saving" else "Save", Modifier.weight(1f), filled = !fresh,
-                enabled = ui.stacked != null && !ui.saving, icon = Icons.Save,
-            ) { model.saveJpeg() }
+    Column(
+        Modifier.height(218.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        when (tab) {
+            0 -> if (adjustable) {
+                val finish = ui.finish
+                Setting("Light", finish.light, 0f..1f) { model.setFinish(finish.copy(light = it)) }
+                Setting("Sharpness", finish.sharpness, 0f..1f) { model.setFinish(finish.copy(sharpness = it)) }
+                Setting("Clarity", finish.clarity, 0f..1f) { model.setFinish(finish.copy(clarity = it)) }
+                Setting("Colour", finish.colour, -1f..1f) { model.setFinish(finish.copy(colour = it)) }
+                Setting("Noise", finish.noise, 0f..1f) { model.setFinish(finish.copy(noise = it)) }
+            } else {
+                Text("Stack again to change the look or compare with a single photo.", Modifier.padding(top = 8.dp), style = Type.Body, color = Ink.Muted)
+            }
+            1 -> {
+                val options = ui.options
+                Segments(StackMethod.entries.map { it.title }, options.method.ordinal) {
+                    model.setOptions(options.copy(method = StackMethod.entries[it]))
+                }
+                Text(options.method.summary, style = Type.Small)
+                Setting("Radius", options.radius.toFloat(), 1f..16f, "${options.radius}", steps = 14) {
+                    model.setOptions(options.copy(radius = it.roundToInt()))
+                }
+                Setting("Smoothing", options.smoothing.toFloat(), 0f..10f, "${options.smoothing}", steps = 9) {
+                    model.setOptions(options.copy(smoothing = it.roundToInt()))
+                }
+            }
+            else -> {
+                Text("Tap a frame to leave it out, then stack again.", style = Type.Small)
+                Filmstrip(model, ui)
+                if (ui.leftOut.isNotEmpty()) {
+                    Text(
+                        if (ui.leftOut.size == 1) "1 frame did not match the others and was left out."
+                        else "${ui.leftOut.size} frames did not match the others and were left out.",
+                        style = Type.Small, color = Ink.Accent,
+                    )
+                }
+            }
         }
     }
-}
-
-@Composable
-private fun Segments(labels: List<String>, selected: Int, onSelect: (Int) -> Unit) = Row(
-    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ink.Background).padding(3.dp),
-) {
-    labels.forEachIndexed { i, label ->
-        val on = i == selected
-        Box(
-            Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(if (on) Ink.Raised else Color.Transparent)
-                .clickable(role = Role.Tab) { onSelect(i) }.padding(vertical = 12.dp),
-            contentAlignment = Alignment.Center,
-        ) { Text(label, style = Type.Value, color = if (on) Ink.Accent else Ink.Muted, maxLines = 1) }
+    Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        val enough = ui.stack.frames.size - ui.excluded.size >= 2
+        val fresh = ui.stacked == null || ui.needsRestack
+        PillButton(
+            if (ui.stacked == null) "Stack" else "Stack again", Modifier.weight(1f), filled = fresh,
+            enabled = enough, icon = Icons.Layers,
+        ) { model.restack() }
+        PillButton(
+            if (ui.saving) "Saving" else "Save", Modifier.weight(1f), filled = !fresh,
+            enabled = ui.stacked != null && !ui.saving, icon = Icons.Save,
+        ) { model.saveJpeg() }
     }
 }
 
 @Composable
 private fun Setting(
-    name: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String, steps: Int = 0, onChange: (Float) -> Unit,
+    name: String, value: Float, range: ClosedFloatingPointRange<Float>, shown: String = "${(value * 100).roundToInt()}", steps: Int = 0,
+    onChange: (Float) -> Unit,
 ) = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    Text(name, Modifier.weight(0.3f), style = Type.Body)
+    Text(name, Modifier.weight(0.27f), style = Type.Body, maxLines = 1)
     Slider(
-        value, onChange, Modifier.weight(0.6f).height(36.dp).semantics { contentDescription = name },
+        value, onChange, Modifier.weight(0.6f).height(34.dp).semantics { contentDescription = name },
         valueRange = range, steps = steps,
         colors = SliderDefaults.colors(
             thumbColor = Ink.Accent, activeTrackColor = Ink.Accent, inactiveTrackColor = Ink.Raised,
             activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent,
         ),
     )
-    Text(shown, Modifier.weight(0.1f), style = Type.Value, textAlign = TextAlign.End, maxLines = 1, softWrap = false)
+    Text(shown, Modifier.weight(0.13f), style = Type.Value, textAlign = TextAlign.End, maxLines = 1, softWrap = false)
 }
 
 @Composable

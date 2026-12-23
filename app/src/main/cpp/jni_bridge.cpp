@@ -1,6 +1,7 @@
 #include <android/bitmap.h>
 #include <jni.h>
 
+#include <cstring>
 #include <new>
 
 #include "focus_stacker.h"
@@ -100,7 +101,8 @@ NATIVE(void, finishPass)(JNIEnv* env, jclass, jlong handle, jint pass) {
 NATIVE(jint, outputWidth)(JNIEnv*, jclass, jlong handle) { return stacker(handle)->outputWidth(); }
 NATIVE(jint, outputHeight)(JNIEnv*, jclass, jlong handle) { return stacker(handle)->outputHeight(); }
 
-NATIVE(void, render)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint rotation, jfloat sharpness, jfloat clarity) {
+NATIVE(void, render)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint rotation, jfloat light,
+                     jfloat sharpness, jfloat clarity, jfloat colour, jfloat noise) {
     LockedBitmap b(env, bitmap);
     if (!usable(env, b)) return;
     const Stacker* s = stacker(handle);
@@ -110,8 +112,11 @@ NATIVE(void, render)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint rot
         raise(env, "java/lang/IllegalArgumentException", "Output bitmap has the wrong size");
         return;
     }
-    guarded(env, [&] { s->render(b.pixels, b.info.stride, rotation, sharpness, clarity); });
+    guarded(env, [&] { s->render(b.pixels, b.info.stride, rotation, {light, sharpness, clarity, colour, noise}); });
 }
+
+NATIVE(jboolean, isUsed)(JNIEnv*, jclass, jlong handle, jint index) { return stacker(handle)->isUsed(index) ? JNI_TRUE : JNI_FALSE; }
+NATIVE(jint, sharpestFrame)(JNIEnv*, jclass, jlong handle) { return stacker(handle)->sharpestFrame(); }
 
 NATIVE(void, renderDepth)(JNIEnv* env, jclass, jlong handle, jobject bitmap, jint rotation) {
     LockedBitmap b(env, bitmap);
@@ -159,4 +164,30 @@ NATIVE(void, analysePreview)(JNIEnv* env, jclass, jobject luma, jint width, jint
                            draw ? reinterpret_cast<uint32_t*>(b.pixels) : nullptr, b.info.stride / 4, bins, sharp);
     env->SetIntArrayRegion(histogram, 0, fstack::kHistogramBins, bins);
     env->SetFloatArrayRegion(tiles, 0, fstack::kTilesX * fstack::kTilesY, sharp);
+}
+
+// Packs a camera frame (any chroma layout) into NV21, the layout Android's JPEG encoder takes.
+NATIVE(jboolean, toNv21)(JNIEnv* env, jclass, jobject yb, jint yStride, jobject ub, jobject vb, jint cStride, jint cStep,
+                         jint w, jint h, jbyteArray out) {
+    const auto* y = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yb));
+    const auto* u = static_cast<const uint8_t*>(env->GetDirectBufferAddress(ub));
+    const auto* v = static_cast<const uint8_t*>(env->GetDirectBufferAddress(vb));
+    const int cw = w / 2, ch = h / 2;
+    if (!y || !u || !v || w < 2 || h < 2 || yStride < w || cStep < 1 || cStride < (cw - 1) * cStep + 1) return JNI_FALSE;
+    const jlong lastChroma = jlong(cStride) * (ch - 1) + jlong(cStep) * (cw - 1) + 1;
+    if (env->GetDirectBufferCapacity(yb) < jlong(yStride) * (h - 1) + w || env->GetDirectBufferCapacity(ub) < lastChroma ||
+        env->GetDirectBufferCapacity(vb) < lastChroma || env->GetArrayLength(out) < w * h + 2 * cw * ch) return JNI_FALSE;
+    auto* o = static_cast<uint8_t*>(env->GetPrimitiveArrayCritical(out, nullptr));
+    if (!o) return JNI_FALSE;
+    for (int r = 0; r < h; ++r) memcpy(o + size_t(r) * w, y + size_t(r) * yStride, size_t(w));
+    uint8_t* c = o + size_t(w) * h;
+    for (int r = 0; r < ch; ++r) {
+        const uint8_t *pu = u + size_t(r) * cStride, *pv = v + size_t(r) * cStride;
+        for (int x = 0; x < cw; ++x) {
+            *c++ = pv[size_t(x) * cStep];
+            *c++ = pu[size_t(x) * cStep];
+        }
+    }
+    env->ReleasePrimitiveArrayCritical(out, o, 0);
+    return JNI_TRUE;
 }

@@ -306,6 +306,25 @@ double refine(const Plane<float>& target, const Plane<float>& image, const Geome
     return meanResidual;
 }
 
+// Correlation between target and image after warping, over the area they share. -1 if they share little.
+double agreement(const Plane<float>& t, const Plane<float>& i, const Geometry& g, const Homography& h) {
+    double st = 0, si = 0, stt = 0, sii = 0, sti = 0, c = 0;
+    for (int y = 1; y < t.h - 1; ++y) {
+        for (int x = 1; x < t.w - 1; ++x) {
+            double u, v;
+            h.apply(g.u(x), g.v(y), u, v);
+            const float sx = float(g.x(u)), sy = float(g.y(v));
+            if (!(sx >= 0 && sy >= 0 && sx < i.w - 1.01f && sy < i.h - 1.01f)) continue;
+            const double a = t.row(y)[x], b = bilinear(i, sx, sy);
+            st += a; si += b; stt += a * a; sii += b * b; sti += a * b; ++c;
+        }
+    }
+    if (c < 0.3 * t.w * t.h) return -1;
+    const double vt = stt - st * st / c, vi = sii - si * si / c;
+    if (vt / c < 0.5 || vi / c < 0.5) return 1;  // blank pictures agree by definition
+    return (sti - st * si / c) / std::sqrt(vt * vi);
+}
+
 // Exhaustive translation search on the coarsest level, by normalised correlation.
 void coarseShift(const Plane<float>& t, const Plane<float>& i, int& bx, int& by) {
     const int rx = t.w / 4, ry = t.h / 4;
@@ -409,6 +428,8 @@ Stacker::Stacker(const Options& options, int frameCount, int fullWidth, int full
     threads_ = opt_.threads > 0 ? opt_.threads : clampi(int(std::thread::hardware_concurrency()), 1, 8);
     toFrame_.assign(n_, Homography());
     gain_.assign(n_, {1.f, 1.f, 1.f});
+    used_.assign(n_, 1);
+    usedCount_ = n_;
     crop_ = {0, 0, fullW_, fullH_};
     reference_ = n_ / 2;
 }
@@ -436,88 +457,119 @@ bool Stacker::addAlignmentFrame(const uint8_t* rgba, int w, int h, size_t stride
         cur.push_back(std::move(next));
     }
 
-    bool ok = true;
+    auto geometry = [&](int level) {
+        const double f = double(1 << level) * k, half = fullW_ / 2.0;
+        return Geometry{f / half, (0.5 * k - half) / half, (0.5 * k - fullH_ / 2.0) / half};
+    };
+    // Lines the new frame up with the latest member of a group.
+    auto match = [&](const Group& to, Homography& step) {
+        const auto& from = to.levels;
+        if (from[0].img.w != w || from[0].img.h != h) return false;
+        if (!opt_.align) return true;
+        const int top = int(cur.size()) - 1;
+        int dx, dy;
+        coarseShift(from[top].img, cur[top].img, dx, dy);
+        step.m[2] = dx * geometry(top).scale;
+        step.m[5] = dy * geometry(top).scale;
+        double residual = 0;
+        for (int l = top; l >= 0; --l) {
+            // Odd steps visit every phase of the 8x8 JPEG grid, whose fixed pattern would bias the fit.
+            const int skip = std::max(1, int(std::lround(std::sqrt(cur[l].img.size() / 300000.0)))) | 1;
+            const int depth = top - l;
+            if (depth < 3) refine(from[l].img, cur[l].img, geometry(l), step, false, 12, 1, threads_);
+            if (depth >= 2 || l == 0)
+                residual = refine(from[l].img, cur[l].img, geometry(l), step, true, 10, skip, threads_);
+        }
+        const double scale = std::sqrt(std::fabs(step.m[0] * step.m[4] - step.m[1] * step.m[3]));
+        if (!(residual < 1e8 && std::isfinite(scale) && scale > 0.7 && scale < 1.4 && std::fabs(step.m[2]) < 0.7 &&
+              std::fabs(step.m[5]) < 0.7 && std::fabs(step.m[6]) < 0.2 && std::fabs(step.m[7]) < 0.2)) return false;
+        const int check = std::max(0, top - 1);  // coarse enough for a change of focus not to matter
+        return agreement(from[check].img, cur[check].img, geometry(check), step) > 0.7;
+    };
+
+    const int index = int(chain_.size());
+    int found = -1;
     Homography step;
-    std::array<float, 3> ratio{1.f, 1.f, 1.f};
-    if (!prev_.empty() && prev_[0].img.w == w && prev_[0].img.h == h) {
-        auto geometry = [&](int level) {
-            const double f = double(1 << level) * k;
-            const double half = fullW_ / 2.0;
-            return Geometry{f / half, (0.5 * k - half) / half, (0.5 * k - fullH_ / 2.0) / half};
-        };
-        if (opt_.align) {
-            const int top = int(cur.size()) - 1;
-            int dx, dy;
-            coarseShift(prev_[top].img, cur[top].img, dx, dy);
-            step.m[2] = dx * geometry(top).scale;
-            step.m[5] = dy * geometry(top).scale;
-            double residual = 0;
-            for (int l = top; l >= 0; --l) {
-                // Odd steps visit every phase of the 8x8 JPEG grid, whose fixed pattern would bias the fit.
-                const int skip = std::max(1, int(std::lround(std::sqrt(cur[l].img.size() / 300000.0)))) | 1;
-                const int depth = top - l;
-                if (depth < 3) refine(prev_[l].img, cur[l].img, geometry(l), step, false, 12, 1, threads_);
-                if (depth >= 2 || l == 0)
-                    residual = refine(prev_[l].img, cur[l].img, geometry(l), step, true, 10, skip, threads_);
-            }
-            const double scale = std::sqrt(std::fabs(step.m[0] * step.m[4] - step.m[1] * step.m[3]));
-            ok = residual < 1e8 && std::isfinite(scale) && scale > 0.7 && scale < 1.4 &&
-                 std::fabs(step.m[2]) < 0.6 && std::fabs(step.m[5]) < 0.6 &&
-                 std::fabs(step.m[6]) < 0.15 && std::fabs(step.m[7]) < 0.15;
-            if (!ok) step = Homography();
-        }
-        if (opt_.matchExposure) {
-            // Mean colour over the shared, unclipped area; defocus leaves it unchanged.
-            const Geometry g = geometry(0);
-            double a[3] = {}, b[3] = {};
-            for (int y = 4; y < h - 4; y += 4) {
-                for (int x = 4; x < w - 4; x += 4) {
-                    double su, sv;
-                    step.apply(g.u(x), g.v(y), su, sv);
-                    const int ix = int(std::lround(g.x(su))), iy = int(std::lround(g.y(sv)));
-                    if (ix < 0 || iy < 0 || ix >= w || iy >= h) continue;
-                    const uint8_t* p = &prevRgb_[(size_t(y) * w + x) * 3];
-                    const uint8_t* q = &rgb[(size_t(iy) * w + ix) * 3];
-                    if (std::max({p[0], p[1], p[2], q[0], q[1], q[2]}) > 248) continue;
-                    for (int c = 0; c < 3; ++c) { a[c] += p[c]; b[c] += q[c]; }
-                }
-            }
-            for (int c = 0; c < 3; ++c)
-                if (a[c] > 0 && b[c] > 0) ratio[c] = clampf(float(a[c] / b[c]), 0.6f, 1.6f);
-        }
+    for (int g = int(groups_.size()) - 1; g >= 0 && found < 0; --g) {
+        step = Homography();
+        if (match(groups_[g], step)) found = g;
     }
-    if (chain_.empty()) {
+    if (found < 0) {
+        const bool first = groups_.empty();
+        if (groups_.size() >= 3) {  // keep memory in check: forget the weakest group
+            auto weakest = std::min_element(groups_.begin(), groups_.end(),
+                                            [](const Group& a, const Group& b) { return a.count < b.count; });
+            const int gone = int(weakest - groups_.begin());
+            groups_.erase(weakest);
+            for (int& g : groupOf_) g = g == gone ? -1 : (g > gone ? g - 1 : g);
+        }
+        Group fresh;
+        fresh.levels = std::move(cur);
+        fresh.rgb = std::move(rgb);
+        fresh.count = 1;
+        fresh.latest = index;
+        groups_.push_back(std::move(fresh));
+        groupOf_.push_back(int(groups_.size()) - 1);
         chain_.push_back(Homography());
         chainGain_.push_back({1.f, 1.f, 1.f});
-    } else {
-        Homography total = step * chain_.back();
-        for (double& m : total.m) m /= total.m[8];
-        chain_.push_back(total);
-        auto g = chainGain_.back();
-        for (int c = 0; c < 3; ++c) g[c] *= ratio[c];
-        chainGain_.push_back(g);
+        return first;
     }
-    prev_ = std::move(cur);
-    prevRgb_ = std::move(rgb);
-    return ok;
+
+    Group& group = groups_[found];
+    if (opt_.matchExposure) {
+        // Mean colour over the shared, unclipped area; defocus leaves it unchanged.
+        const Geometry g = geometry(0);
+        double a[3] = {}, b[3] = {};
+        for (int y = 4; y < h - 4; y += 4) {
+            for (int x = 4; x < w - 4; x += 4) {
+                double su, sv;
+                step.apply(g.u(x), g.v(y), su, sv);
+                const int ix = int(std::lround(g.x(su))), iy = int(std::lround(g.y(sv)));
+                if (ix < 0 || iy < 0 || ix >= w || iy >= h) continue;
+                const uint8_t* p = &group.rgb[(size_t(y) * w + x) * 3];
+                const uint8_t* q = &rgb[(size_t(iy) * w + ix) * 3];
+                if (std::max({p[0], p[1], p[2], q[0], q[1], q[2]}) > 248) continue;
+                for (int c = 0; c < 3; ++c) { a[c] += p[c]; b[c] += q[c]; }
+            }
+        }
+        for (int c = 0; c < 3; ++c)
+            if (a[c] > 0 && b[c] > 0) group.gain[c] *= clampf(float(a[c] / b[c]), 0.5f, 2.f);
+    }
+    group.toLatest = step * group.toLatest;
+    for (double& m : group.toLatest.m) m /= group.toLatest.m[8];
+    group.levels = std::move(cur);
+    group.rgb = std::move(rgb);
+    group.latest = index;
+    ++group.count;
+    groupOf_.push_back(found);
+    chain_.push_back(group.toLatest);
+    chainGain_.push_back(group.gain);
+    return true;
 }
 
 void Stacker::finishAlignment() {
-    prev_.clear();
-    prevRgb_ = std::vector<uint8_t>();
     if (int(chain_.size()) == n_) {
+        int main = 0;
+        for (int g = 1; g < int(groups_.size()); ++g) if (groups_[g].count > groups_[main].count) main = g;
+        usedCount_ = 0;
+        std::vector<int> members;
+        for (int i = 0; i < n_; ++i) {
+            used_[i] = groupOf_[i] == main;
+            if (used_[i]) { members.push_back(i); ++usedCount_; }
+        }
+        const int middle = members[members.size() / 2];
         // The frame with the narrowest view is covered by all the others, so little gets cropped.
         double bestScale = -1;
-        int narrow = n_ / 2;
+        int narrow = middle;
         std::vector<double> scales(n_);
-        for (int i = 0; i < n_; ++i) {
+        for (int i : members) {
             const auto& m = chain_[i].m;
             scales[i] = std::sqrt(std::fabs(m[0] * m[4] - m[1] * m[3]));
             if (scales[i] > bestScale) { bestScale = scales[i]; narrow = i; }
         }
-        reference_ = bestScale / scales[n_ / 2] < 1.002 ? n_ / 2 : narrow;
+        reference_ = bestScale / scales[middle] < 1.002 ? middle : narrow;
         const Homography inv = chain_[reference_].inverse();
-        for (int i = 0; i < n_; ++i) {
+        for (int i : members) {
             toFrame_[i] = i == reference_ ? Homography() : chain_[i] * inv;
             for (int c = 0; c < 3; ++c) {
                 const float g = chainGain_[i][c] / chainGain_[reference_][c];
@@ -525,6 +577,7 @@ void Stacker::finishAlignment() {
             }
         }
     }
+    groups_.clear();
     computeCrop();
 }
 
@@ -532,7 +585,7 @@ void Stacker::computeCrop() {
     double x0 = 0, y0 = 0, x1 = fullW_, y1 = fullH_;
     const double limX = fullW_ * 0.35, limY = fullH_ * 0.35;
     std::vector<RowMapper> maps;
-    for (const auto& t : toFrame_) maps.emplace_back(t, fullW_, fullH_);
+    for (int i = 0; i < n_; ++i) if (used_[i]) maps.emplace_back(toFrame_[i], fullW_, fullH_);
     auto outside = [&](double x, double y) {
         for (const auto& m : maps) {
             float sx, sy;
@@ -653,7 +706,7 @@ void Stacker::warpLuma(int index, const uint8_t* rgba, int w, int h, size_t stri
 // ---------------------------------------------------------------- stacker: passes
 
 void Stacker::addFrame(int pass, int index, const uint8_t* rgba, int w, int h, size_t stride) {
-    if (index < 0 || index >= n_ || w != fullW_ || h != fullH_) return;
+    if (!isUsed(index) || w != fullW_ || h != fullH_) return;
     if (pass == 0) analyseFrame(index, rgba, w, h, stride);
     else if (opt_.method == Method::DepthMap) fuseDepthFrame(index, rgba, w, h, stride);
     else fusePyramidFrame(index, rgba, w, h, stride);
@@ -704,6 +757,9 @@ void Stacker::analyseFrame(int index, const uint8_t* rgba, int w, int h, size_t 
         best_.fill(-1.f); before_.fill(0.f); after_.fill(0.f); last_.fill(0.f); sum_.fill(0.f);
         bestIndex_.fill(0);
     }
+    const int previous = lastAnalysed_;
+    lastAnalysed_ = index;
+    ++analysed_;
     parallel(threads_, hh, 32, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             float *bf = best_.row(y), *pf = before_.row(y), *nf = after_.row(y), *lf = last_.row(y), *sf = sum_.row(y);
@@ -716,7 +772,7 @@ void Stacker::analyseFrame(int index, const uint8_t* rgba, int w, int h, size_t 
                 if (f[x] > bf[x]) {
                     bf[x] = f[x]; bi[x] = int16_t(index); pf[x] = lf[x]; nf[x] = 0;
                     gd[x] = uint8_t(m[x] / kScale);
-                } else if (bi[x] == index - 1) {
+                } else if (bi[x] == previous) {
                     nf[x] = f[x];
                 }
                 lf[x] = f[x];
@@ -734,9 +790,9 @@ void Stacker::finishDepth() {
 
     // Sensor noise, taken from the least detailed parts of the picture.
     std::vector<float> sample;
-    for (int y = 0; y < h; y += 7) for (int x = 0; x < w; x += 7) sample.push_back(sum_.row(y)[x] / n_);
+    for (int y = 0; y < h; y += 7) for (int x = 0; x < w; x += 7) sample.push_back(sum_.row(y)[x] / std::max(1, analysed_));
     std::nth_element(sample.begin(), sample.begin() + sample.size() / 20, sample.end());
-    const float noise = clampf(sample[sample.size() / 20], 0.05f, 6.f);
+    const float noise = clampf(sample[sample.size() / 20], 0.05f, 200.f);
 
     // A blurred bright edge spills weak contrast into the smooth area beside it, which would read as
     // the wrong depth. Such spill is faint next to the edge itself, so compare with the surroundings.
@@ -758,13 +814,17 @@ void Stacker::finishDepth() {
                     if (den < -1e-5f) sub = clampf(0.5f * (lp - lq) / den, -0.5f, 0.5f);
                 }
                 depth_.row(y)[x] = i + sub;
-                const float mean = sum_.row(y)[x] / n_;
+                const float mean = sum_.row(y)[x] / std::max(1, analysed_);
                 const float peak = (b - mean) / (b + 1e-6f);
                 confidence_.row(y)[x] = smoothstep(0.12f, 0.55f, peak) * smoothstep(1.2f, 6.f, b / noise) *
                                          smoothstep(0.1f, 0.7f, b / (around.row(y)[x] + 1e-6f));
             }
         }
     });
+    std::vector<double> share(n_, 0.0);
+    for (int y = 0; y < h; y += 3) for (int x = 0; x < w; x += 3) share[bestIndex_.row(y)[x]] += confidence_.row(y)[x];
+    sharpest_ = int(std::max_element(share.begin(), share.end()) - share.begin());
+    if (!used_[sharpest_]) sharpest_ = reference_;
     best_.reset(); before_.reset(); after_.reset(); sum_.reset(); bestIndex_.reset();
 
     if (n_ > 1) {
@@ -940,7 +1000,7 @@ void Stacker::fusePyramidFrame(int index, const uint8_t* rgba, int w, int h, siz
             }
             if (sample.size() > 20) {
                 std::nth_element(sample.begin(), sample.begin() + sample.size() / 10, sample.end());
-                L.noise = clampf(5.f * sample[sample.size() / 10], 0.2f, 60.f);
+                L.noise = clampf(8.f * sample[sample.size() / 10], 0.2f, 3000.f);
             } else L.noise = 1.f;
         }
         const float noise = L.noise;
@@ -1041,7 +1101,7 @@ struct Placement {  // where output pixel (x, y) lands after rotation
 
 }  // namespace
 
-void Stacker::render(uint8_t* rgba, size_t stride, int rotation, float sharpness, float clarity) const {
+void Stacker::render(uint8_t* rgba, size_t stride, int rotation, const Finish& f) const {
     if (result_[0].empty()) return;
     const int w = crop_.w, h = crop_.h;
     const Placement place{w, h, rotation, stride};
@@ -1055,7 +1115,106 @@ void Stacker::render(uint8_t* rgba, size_t stride, int rotation, float sharpness
             for (int x = 0; x < w; ++x) o[x] = (0.299f * r[x] + 0.587f * g[x] + 0.114f * b[x]) * inv;
         }
     });
-    if (clarity > 0) {  // local contrast works on a quarter-size copy; the blur is wide anyway
+
+    // Tone curve: spread the picture over the full range and bring the midtones up if they are dark.
+    std::vector<float> tone(1025, 1.f);
+    if (f.light > 0) {
+        std::vector<double> histogram(256, 0.0);
+        double count = 0;
+        for (int y = 0; y < h; y += 3) for (int x = 0; x < w; x += 3) {
+            histogram[clampi(int(luma.row(y)[x]), 0, 255)] += 1;
+            ++count;
+        }
+        auto percentile = [&](double p) {
+            double acc = 0;
+            for (int i = 0; i < 256; ++i) if ((acc += histogram[i]) >= p * count) return float(i);
+            return 255.f;
+        };
+        const float black = std::min(percentile(0.004) * 0.85f, 40.f);
+        const float white = std::max(percentile(0.996), black + 50.f);
+        const float gain = clampf(246.f / (white - black), 1.f, 2.6f);
+        const float mid = clampf((percentile(0.5) - black) * gain / 255.f, 0.02f, 0.98f);
+        // Move the middle part of the way to a normal brightness; night scenes keep their mood.
+        const float goal = mid < 0.40f ? mid + 0.55f * (0.40f - mid) : mid;
+        const float gamma = clampf(std::log(goal) / std::log(mid), 0.62f, 1.f);
+        for (int i = 0; i <= 1024; ++i) {
+            const float v = i * (255.f / 1024.f);
+            const float t = clampf((v - black) * gain / 255.f, 0.f, 1.15f);
+            const float curved = std::min(255.f, 255.f * std::pow(t, gamma));
+            const float target = v + f.light * (curved - v);
+            tone[i] = v < 1.f ? 1.f : clampf(target / v, 0.2f, 3.2f);
+        }
+        for (int i = 3; i >= 0; --i) tone[i] = tone[4];
+    }
+
+    // Grain left in the picture, from the calmest tenth of small blocks.
+    float grain = 0.6f;
+    {
+        std::vector<float> blocks;
+        for (int y = 8; y + 10 < h; y += 37) for (int x = 8; x + 10 < w; x += 41) {
+            float e = 0;
+            for (int j = 0; j < 6; ++j) for (int i = 0; i < 6; ++i) {
+                const float *p = luma.row(y + j) + x + i, *u = luma.row(y + j - 1) + x + i, *d = luma.row(y + j + 1) + x + i;
+                const float v = p[0] - 0.25f * (p[-1] + p[1] + u[0] + d[0]);
+                e += v * v;
+            }
+            blocks.push_back(e / 36);
+        }
+        if (blocks.size() > 20) {
+            std::nth_element(blocks.begin(), blocks.begin() + blocks.size() / 10, blocks.end());
+            grain = clampf(std::sqrt(blocks[blocks.size() / 10]), 0.3f, 12.f);
+        }
+    }
+
+    // Colour planes at half size, smoothed along the picture's own edges.
+    Plane<float> chroma[2];
+    if (f.noise > 0) {
+        const int hw = (w + 1) / 2, hh = (h + 1) / 2, r = 3 + int(f.noise * 5.f);
+        Plane<float> guide(hw, hh);
+        for (auto& c : chroma) c = Plane<float>(hw, hh);
+        parallel(threads_, hh, 32, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const int a = 2 * y, b = std::min(a + 1, h - 1);
+                for (int x = 0; x < hw; ++x) {
+                    const int p = 2 * x, q = std::min(p + 1, w - 1);
+                    auto pool = [&](const int16_t* m, const int16_t* n) { return 0.25f * inv * (float(m[p]) + m[q] + n[p] + n[q]); };
+                    const float R = pool(result_[0].row(a), result_[0].row(b)), B = pool(result_[2].row(a), result_[2].row(b));
+                    const float Y = 0.299f * R + 0.587f * pool(result_[1].row(a), result_[1].row(b)) + 0.114f * B;
+                    guide.row(y)[x] = Y;
+                    chroma[0].row(y)[x] = R - Y;
+                    chroma[1].row(y)[x] = B - Y;
+                }
+            }
+        });
+        Plane<float> mg(hw, hh), vg(hw, hh);
+        const size_t n = guide.size();
+        for (size_t i = 0; i < n; ++i) { mg.d[i] = guide.d[i]; vg.d[i] = guide.d[i] * guide.d[i]; }
+        boxBlur(mg, r, threads_);
+        boxBlur(vg, r, threads_);
+        const float eps = 6.f + 30.f * grain * f.noise;
+        for (auto& c : chroma) {
+            Plane<float> mc(hw, hh), mgc(hw, hh);
+            for (size_t i = 0; i < n; ++i) { mc.d[i] = c.d[i]; mgc.d[i] = c.d[i] * guide.d[i]; }
+            boxBlur(mc, r, threads_);
+            boxBlur(mgc, r, threads_);
+            for (size_t i = 0; i < n; ++i) {
+                const float a = (mgc.d[i] - mg.d[i] * mc.d[i]) / (vg.d[i] - mg.d[i] * mg.d[i] + eps);
+                mgc.d[i] = a;
+                mc.d[i] -= a * mg.d[i];
+            }
+            boxBlur(mgc, r, threads_);
+            boxBlur(mc, r, threads_);
+            // Strong colour edges that luminance cannot explain stay as they are.
+            const float keep = 10.f + 6.f * grain;
+            for (size_t i = 0; i < n; ++i) {
+                const float smooth = mgc.d[i] * guide.d[i] + mc.d[i], d = std::fabs(c.d[i] - smooth);
+                const float t = std::min(1.f, 2.f * f.noise) * clampf(2.f - d / keep, 0.f, 1.f);
+                c.d[i] = c.d[i] + t * (smooth - c.d[i]);
+            }
+        }
+    }
+
+    if (f.clarity > 0) {  // local contrast works on a quarter-size copy; the blur is wide anyway
         Plane<float> half;
         downf(luma, half, threads_);
         downf(half, wide, threads_);
@@ -1063,13 +1222,15 @@ void Stacker::render(uint8_t* rgba, size_t stride, int rotation, float sharpness
         boxBlur(wide, r, threads_);
         boxBlur(wide, r, threads_);
     }
+    const float floor = 0.6f + 1.1f * grain;                  // ripples below this are grain, not detail
+    const float coring = 1.4f * grain, saturation = 1.f + (f.colour > 0 ? 0.6f : 1.f) * f.colour;
     parallel(threads_, h, 32, [&](int y0, int y1) {
         std::vector<float> v(w + 4), add(w);
         for (int y = y0; y < y1; ++y) {
-            const int16_t *r = result_[0].row(y), *g = result_[1].row(y), *b = result_[2].row(y);
+            const int16_t *r = result_[0].row(y), *b = result_[2].row(y);
             const float* l = luma.row(y);
             std::fill(add.begin(), add.end(), 0.f);
-            if (sharpness > 0) {
+            if (f.sharpness > 0 || f.noise > 0) {
                 const float *a = luma.row(std::max(0, y - 2)), *b1 = luma.row(std::max(0, y - 1)),
                             *c = luma.row(std::min(h - 1, y + 1)), *d = luma.row(std::min(h - 1, y + 2));
                 float* p = v.data() + 2;
@@ -1079,12 +1240,13 @@ void Stacker::render(uint8_t* rgba, size_t stride, int rotation, float sharpness
                 for (int x = 0; x < w; ++x) {
                     const float blur = (p[x - 2] + p[x + 2] + 4 * (p[x - 1] + p[x + 1]) + 6 * p[x]) * (1.f / 16.f);
                     const float e = l[x] - blur, m = std::fabs(e);
-                    // Leave noise-sized ripples alone and hold back on strong edges, which would ring.
-                    const float gate = m / (m + 1.2f), limit = 1.f / (1.f + m * 0.03f);
-                    add[x] = 1.6f * sharpness * e * gate * limit;
+                    // Leave grain alone and hold back on strong edges, which would ring.
+                    const float gate = m * m / (m * m + floor * floor), limit = 1.f / (1.f + m * 0.03f);
+                    add[x] = 1.8f * f.sharpness * e * gate * limit;
+                    add[x] -= 0.85f * f.noise * e * (coring * coring) / (e * e + coring * coring);
                 }
             }
-            if (clarity > 0) {
+            if (f.clarity > 0) {
                 const float sy = std::min(y * 0.25f, wide.h - 1.f);
                 const int iy = std::min(int(sy), wide.h - 2);
                 const float fy = sy - iy;
@@ -1095,14 +1257,31 @@ void Stacker::render(uint8_t* rgba, size_t stride, int rotation, float sharpness
                     const float m = (a[ix] * (1 - fx) + a[ix + 1] * fx) * (1 - fy) + (c[ix] * (1 - fx) + c[ix + 1] * fx) * fy;
                     const float mid = 1.f - std::fabs(l[x] - 127.5f) / 127.5f;
                     const float e = l[x] - m;
-                    add[x] += 0.55f * clarity * e / (1.f + std::fabs(e) * 0.02f) * (0.35f + 0.65f * mid);
+                    add[x] += 0.55f * f.clarity * e / (1.f + std::fabs(e) * 0.02f) * (0.35f + 0.65f * mid);
                 }
             }
+            const float cy = std::min(y * 0.5f, chroma[0].h - 1.f);
+            const int cyi = std::max(0, std::min(int(cy), chroma[0].h - 2));
+            const float cyf = cy - cyi;
             for (int x = 0; x < w; ++x) {
+                float dr = r[x] * inv - l[x], db = b[x] * inv - l[x];
+                if (f.noise > 0) {
+                    const int ix = std::min(x >> 1, chroma[0].w - 2);
+                    const float fx = std::min(x * 0.5f - ix, 1.f);
+                    auto at = [&](const Plane<float>& c) {
+                        const float *p = c.row(cyi) + ix, *q = c.row(cyi + 1) + ix;
+                        return (p[0] * (1 - fx) + p[1] * fx) * (1 - cyf) + (q[0] * (1 - fx) + q[1] * fx) * cyf;
+                    };
+                    dr = at(chroma[0]);
+                    db = at(chroma[1]);
+                }
+                const float dg = -(0.299f * dr + 0.114f * db) * (1.f / 0.587f);
+                const float t = tone[clampi(int(l[x] * (1024.f / 255.f)), 0, 1024)];
+                const float Y = (l[x] + add[x]) * t, c = t * saturation;
                 uint8_t* o = place.at(rgba, x, y);
-                o[0] = uint8_t(clampf(r[x] * inv + add[x] + 0.5f, 0.f, 255.f));
-                o[1] = uint8_t(clampf(g[x] * inv + add[x] + 0.5f, 0.f, 255.f));
-                o[2] = uint8_t(clampf(b[x] * inv + add[x] + 0.5f, 0.f, 255.f));
+                o[0] = uint8_t(clampf(Y + dr * c + 0.5f, 0.f, 255.f));
+                o[1] = uint8_t(clampf(Y + dg * c + 0.5f, 0.f, 255.f));
+                o[2] = uint8_t(clampf(Y + db * c + 0.5f, 0.f, 255.f));
                 o[3] = 255;
             }
         }
@@ -1111,7 +1290,7 @@ void Stacker::render(uint8_t* rgba, size_t stride, int rotation, float sharpness
 
 void Stacker::renderFrame(int index, const uint8_t* rgba, int w, int h, size_t stride,
                           uint8_t* out, size_t outStride, int rotation) const {
-    if (index < 0 || index >= n_ || w != fullW_ || h != fullH_) return;
+    if (!isUsed(index) || w != fullW_ || h != fullH_) return;
     const Placement place{crop_.w, crop_.h, rotation, outStride};
     const auto g = gain_[index];
     resample(toFrame_[index], crop_, rgba, w, h, stride, threads_, [&](int y, int x, Vec4 v) {

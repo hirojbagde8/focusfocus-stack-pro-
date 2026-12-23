@@ -1,9 +1,11 @@
 package io.github.hirojbagde8.focusstackpro.stack
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
@@ -77,42 +79,86 @@ class StackStore(private val context: Context) {
         return Stack(dir, json.optLong("createdAt"), json.optBoolean("imported"), json.optString("notes"), frames)
     }
 
+    /** A stack made from pictures, and how many of them did not match the rest in size. */
+    class Imported(val stack: Stack, val skipped: Int)
+
     /** Copies pictures into a new stack, in the order they were taken. */
-    suspend fun import(uris: List<Uri>, onProgress: (Int) -> Unit): Stack = withContext(Dispatchers.IO) {
+    suspend fun import(uris: List<Uri>, onProgress: (Int) -> Unit): Imported = withContext(Dispatchers.IO) {
         val dir = begin()
         try {
-            val copied = uris.mapIndexed { i, uri ->
+            val copied = uris.mapIndexedNotNull { i, uri ->
                 val file = File(dir, "import_$i")
                 context.contentResolver.openInputStream(uri).use { input ->
                     requireNotNull(input) { "One of the pictures could not be opened" }
                     file.outputStream().use { input.copyTo(it) }
                 }
                 onProgress(i + 1)
-                file
+                describe(file)
             }
-            val bounds = copied.map { file ->
-                BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    .also { BitmapFactory.decodeFile(file.path, it) }
+            // Keep the most common size; a picture turned the other way is brought upright with the rest.
+            val upright = copied.map { if (it.rotation % 180 == 0) it.width to it.height else it.height to it.width }
+            val common = upright.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+            val chosen = copied.filterIndexed { i, _ -> upright[i] == common }
+            require(chosen.size >= 2) { "Pick at least two pictures of the same size and orientation" }
+            if (chosen.any { it.width != chosen[0].width || it.rotation != chosen[0].rotation }) {
+                chosen.filter { it.rotation != 0 }.forEach(::makeUpright)
             }
-            require(bounds.all { it.outWidth > 0 }) { "One of the pictures is in a format Android cannot read" }
-            require(bounds.all { it.outWidth == bounds[0].outWidth && it.outHeight == bounds[0].outHeight }) {
-                "All the pictures must be the same size and orientation"
-            }
-            val times = copied.map(::takenAt)
-            val order = if (times.all { it != null } && times.toSet().size > 1) {
-                copied.indices.sortedBy { times[it] }
-            } else {
-                copied.indices.toList()
-            }
+            val times = chosen.map { takenAt(it.file) }
+            val order = if (times.all { it != null } && times.toSet().size > 1) chosen.indices.sortedBy { times[it] }
+            else chosen.indices.toList()
             order.forEachIndexed { position, source ->
-                val extension = bounds[source].outMimeType?.substringAfter('/')?.replace("jpeg", "jpg") ?: "jpg"
-                check(copied[source].renameTo(frameFile(dir, position, extension)))
+                val extension = describe(chosen[source].file)?.type?.substringAfter('/')?.replace("jpeg", "jpg") ?: "jpg"
+                check(chosen[source].file.renameTo(frameFile(dir, position, extension)))
             }
-            finish(dir, imported = true, notes = "${uris.size} imported pictures")
+            dir.listFiles().orEmpty().filter { it.name.startsWith("import_") }.forEach { it.delete() }
+            Imported(finish(dir, imported = true, notes = "${chosen.size} pictures"), uris.size - chosen.size)
         } catch (t: Throwable) {
             dir.deleteRecursively()
             throw t
         }
+    }
+
+    private class Picture(val file: File, val width: Int, val height: Int, val rotation: Int, val type: String?)
+
+    private fun describe(file: File): Picture? {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, o)
+        return if (o.outWidth <= 0) null
+        else Picture(file, o.outWidth, o.outHeight, StackEngine.rotationOf(file, o.outMimeType), o.outMimeType)
+    }
+
+    private fun makeUpright(picture: Picture) {
+        val source = checkNotNull(BitmapFactory.decodeFile(picture.file.path)) { "One of the pictures could not be read" }
+        val turned = Bitmap.createBitmap(
+            source, 0, 0, source.width, source.height, Matrix().apply { postRotate(picture.rotation.toFloat()) }, true,
+        )
+        val exif = runCatching { ExifInterface(picture.file) }.getOrNull()
+        val kept = KEPT_TAGS.mapNotNull { tag -> exif?.getAttribute(tag)?.let { tag to it } }
+        picture.file.outputStream().use { turned.compress(Bitmap.CompressFormat.JPEG, 100, it) }
+        source.recycle()
+        turned.recycle()
+        ExifInterface(picture.file).apply {
+            kept.forEach { (tag, value) -> setAttribute(tag, value) }
+            saveAttributes()
+        }
+    }
+
+    /** Pictures other apps have added to the camera folder since [since], oldest first. */
+    suspend fun newPhotos(since: Long): List<Uri> = withContext(Dispatchers.IO) {
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val columns = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.RELATIVE_PATH)
+        context.contentResolver.query(
+            collection, columns, "${MediaStore.Images.Media.DATE_ADDED} >= ?", arrayOf("${since / 1000}"),
+            "${MediaStore.Images.Media.DATE_ADDED} ASC, ${MediaStore.Images.Media._ID} ASC",
+        )?.use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    if (rows.getString(1).orEmpty().startsWith("${Environment.DIRECTORY_DCIM}/")) {
+                        add(ContentUris.withAppendedId(collection, rows.getLong(0)))
+                    }
+                }
+            }
+        }.orEmpty()
     }
 
     private fun takenAt(file: File): String? = runCatching {
@@ -186,7 +232,7 @@ class StackStore(private val context: Context) {
         const val META = "stack.json"
         val KEPT_TAGS = listOf(
             ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_DATETIME,
-            ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_F_NUMBER,
+            ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_F_NUMBER,
             ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, ExifInterface.TAG_FOCAL_LENGTH,
             ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, ExifInterface.TAG_LENS_MODEL,
         )

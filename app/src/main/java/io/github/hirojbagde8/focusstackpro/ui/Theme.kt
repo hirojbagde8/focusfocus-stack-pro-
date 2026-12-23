@@ -1,18 +1,25 @@
 package io.github.hirojbagde8.focusstackpro.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -134,6 +141,42 @@ fun PillButton(
     ) {
         if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = content)
         Text(text, style = Type.Value, color = content, maxLines = 1)
+    }
+}
+
+/** A row of choices with one picked. */
+@Composable
+fun Segments(labels: List<String>, selected: Int, modifier: Modifier = Modifier, enabled: Boolean = true, onSelect: (Int) -> Unit) = Row(
+    modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ink.Background).padding(3.dp),
+) {
+    labels.forEachIndexed { i, label ->
+        val on = i == selected
+        Box(
+            Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(if (on) Ink.Raised else Color.Transparent)
+                .clickable(enabled = enabled, role = Role.Tab) { onSelect(i) }.padding(vertical = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text(label, style = Type.Value, color = if (on) Ink.Accent else Ink.Muted, maxLines = 1) }
+    }
+}
+
+/** A panel that rises from the bottom over a dimmed screen. */
+@Composable
+fun BottomPanel(title: String, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    BackHandler(onBack = onDismiss)
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.6f)).clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss)) {
+        Column(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(Ink.Panel)
+                .clickable(remember { MutableInteractionSource() }, null) {}
+                .navigationBarsPadding().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f), style = Type.Title)
+                IconButton(Icons.Close, "Close", onClick = onDismiss)
+            }
+            content()
+        }
     }
 }
 

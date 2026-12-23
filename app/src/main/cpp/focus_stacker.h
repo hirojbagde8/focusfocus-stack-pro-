@@ -38,6 +38,15 @@ struct Homography {
     Homography inverse() const;
 };
 
+// How the finished picture is developed. Everything is 0..1 except colour, which is -1..1.
+struct Finish {
+    float light = 0.f;      // evens out exposure: lifts dull, dark stacks and leaves good ones alone
+    float sharpness = 0.f;
+    float clarity = 0.f;    // local contrast
+    float colour = 0.f;
+    float noise = 0.f;      // clean-up of grain and colour blotches
+};
+
 struct Rect { int x = 0, y = 0, w = 0, h = 0; };
 
 template <class T>
@@ -61,7 +70,7 @@ public:
     Stacker(const Options& options, int frameCount, int fullWidth, int fullHeight);
 
     // Step 1: call once per frame, in order, with a reduced-size copy (long side about 1500-2200 px).
-    // Returns false when the frame could not be registered to the one before it.
+    // Returns false when the frame does not fit any earlier one, for example because of a big jump.
     bool addAlignmentFrame(const uint8_t* rgba, int w, int h, size_t stride);
     void finishAlignment();
 
@@ -75,7 +84,11 @@ public:
     int outputHeight() const { return crop_.h; }
     Rect crop() const { return crop_; }
     int referenceFrame() const { return reference_; }
-    void render(uint8_t* rgba, size_t stride, int rotation, float sharpness, float clarity) const;
+    // False for frames that did not fit the others and were left out.
+    bool isUsed(int index) const { return index >= 0 && index < n_ && used_[index]; }
+    // The frame that holds more in-focus detail than any other.
+    int sharpestFrame() const { return sharpest_; }
+    void render(uint8_t* rgba, size_t stride, int rotation, const Finish& finish) const;
     void renderDepth(uint8_t* rgba, size_t stride, int rotation) const;
     // One original frame, aligned and cropped like the result, for before/after comparison.
     void renderFrame(int index, const uint8_t* rgba, int w, int h, size_t stride,
@@ -85,6 +98,14 @@ public:
 
 private:
     struct AlignLevel { Plane<float> img; };
+    // Frames that fit together. The largest group becomes the stack.
+    struct Group {
+        std::vector<AlignLevel> levels;   // latest member, which the next frame is matched to
+        std::vector<uint8_t> rgb;
+        Homography toLatest;              // first member -> latest member
+        std::array<float, 3> gain{1.f, 1.f, 1.f};
+        int count = 0, latest = 0;
+    };
     struct Level {
         int w = 0, h = 0;
         Plane3 cur;            // Gaussian, then Laplacian, of the frame being added
@@ -108,12 +129,14 @@ private:
     Rect crop_;
 
     // Alignment state
-    std::vector<AlignLevel> prev_;
-    std::vector<uint8_t> prevRgb_;
-    std::vector<Homography> chain_;               // frame 0 -> frame i
+    std::vector<Group> groups_;
+    std::vector<int> groupOf_;
+    std::vector<Homography> chain_;               // first frame of its group -> frame i
     std::vector<std::array<float, 3>> chainGain_;
     std::vector<Homography> toFrame_;             // reference -> frame i
     std::vector<std::array<float, 3>> gain_;
+    std::vector<char> used_;
+    int usedCount_ = 0, sharpest_ = 0;
 
     // Depth state, all at half resolution
     Plane<float> best_, before_, after_, last_, sum_;
@@ -121,6 +144,7 @@ private:
     Plane<uint8_t> guide_;
     Plane<float> depth_, confidence_;
     Plane<int16_t> luma_;
+    int analysed_ = 0, lastAnalysed_ = -1;
 
     // Fusion state
     std::vector<Level> levels_;

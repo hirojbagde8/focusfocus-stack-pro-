@@ -24,16 +24,16 @@ data class FocusRange(val near: Float, val far: Float) {
 
 object Optics {
     const val MIN_FRAMES = 2
-    const val MAX_FRAMES = 150
+    const val MAX_FRAMES = 200
 
     /** Blur, in photo pixels, allowed halfway between two neighbouring frames. */
     private const val SHARP_PIXELS = 1.5f
 
     /** Frames needed to cover [range] with no soft gaps: blur diameter = f^2 / N * defocus in dioptres. */
-    fun framesFor(lens: Lens, range: FocusRange): Int {
+    fun framesFor(lens: Lens, range: FocusRange, extraZoom: Float = 1f): Int {
         val f = lens.focalLength / 1000f
-        val step = 2f * SHARP_PIXELS * (lens.pixelPitchMm / 1000f) * lens.aperture / (f * f)
-        return (ceil(range.span / step).toInt() + 1).coerceIn(5, 100)
+        val step = 2f * SHARP_PIXELS * (lens.pixelPitchMm / extraZoom / 1000f) * lens.aperture / (f * f)
+        return (ceil(range.span / step).toInt() + 1).coerceIn(3, MAX_FRAMES)
     }
 
     fun distance(lens: Lens, dioptres: Float): String = when {

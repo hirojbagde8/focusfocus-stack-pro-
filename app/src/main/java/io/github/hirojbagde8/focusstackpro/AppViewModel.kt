@@ -18,6 +18,8 @@ import io.github.hirojbagde8.focusstackpro.camera.CameraController
 import io.github.hirojbagde8.focusstackpro.camera.FocusRange
 import io.github.hirojbagde8.focusstackpro.camera.Lens
 import io.github.hirojbagde8.focusstackpro.camera.Optics
+import io.github.hirojbagde8.focusstackpro.camera.Setup
+import io.github.hirojbagde8.focusstackpro.camera.Shooting
 import io.github.hirojbagde8.focusstackpro.stack.Finish
 import io.github.hirojbagde8.focusstackpro.stack.Stack
 import io.github.hirojbagde8.focusstackpro.stack.StackEngine
@@ -45,19 +47,30 @@ sealed interface Screen {
 data class BracketUi(
     val lenses: List<Lens> = emptyList(),
     val lens: Lens? = null,
-    val range: FocusRange = FocusRange(1f, 0f),
-    /** Null follows the suggestion for the chosen range. */
-    val frames: Int? = null,
+    val shooting: Shooting = Shooting.Handheld,
+    /** Null finds the subject's near and far edge each time the shutter is pressed. */
+    val chosenRange: FocusRange? = null,
+    /** The range used last, for showing where the frames went. */
+    val lastRange: FocusRange? = null,
+    val frames: Int = 15,
+    val pixels: Long = 0,
     val timerSeconds: Int = 0,
     val settleMs: Int = 150,
     val grid: Boolean = false,
     val capture: CaptureUi? = null,
     val scan: Float? = null,
     val importing: String? = null,
+    val phoneCamera: PhoneCameraUi? = null,
 ) {
-    val suggestedFrames: Int get() = lens?.let { Optics.framesFor(it, range) } ?: 20
-    val frameCount: Int get() = frames ?: suggestedFrames
+    val range: FocusRange get() = chosenRange ?: lastRange ?: FocusRange(lens?.closest?.takeIf { it > 0 } ?: 1f, 0f)
 }
+
+/** The route through the phone's own camera app. */
+data class PhoneCameraUi(
+    val waiting: Boolean = false,
+    val photos: List<Uri> = emptyList(),
+    val excluded: Set<Uri> = emptySet(),
+)
 
 data class CaptureUi(val countdown: Int, val taken: Int, val total: Int)
 
@@ -76,7 +89,7 @@ data class ResultUi(
     val single: Bitmap? = null,
     val depth: Bitmap? = null,
     val error: String? = null,
-    val unaligned: Int = 0,
+    val leftOut: List<Int> = emptyList(),
     val saving: Boolean = false,
 ) {
     val needsRestack: Boolean get() = progress == null && builtWith != null && builtWith != (options to excluded)
@@ -91,6 +104,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val screen = MutableStateFlow<Screen>(Screen.Camera)
     val bracket = MutableStateFlow(
         BracketUi(
+            shooting = Shooting.entries[prefs.getInt("shooting", 0).coerceIn(0, 1)],
+            frames = prefs.getInt("frames", 15),
+            pixels = prefs.getLong("pixels", 0),
             timerSeconds = prefs.getInt("timer", 0),
             settleMs = prefs.getInt("settle", 150),
             grid = prefs.getBoolean("grid", false),
@@ -103,6 +119,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Clockwise rotation of the phone from upright, in steps of 90 degrees. */
     @Volatile var deviceRotation = 0
 
+    /** Where the subject is in the viewfinder: the last place tapped, or the middle. */
+    private var subject = 0.5f to 0.5f
     private var texture: SurfaceTexture? = null
     private var resumed = false
     private var captureJob: Job? = null
@@ -111,6 +129,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var engine: StackEngine? = null
 
     init {
+        camera.settings.update { it.copy(natural = prefs.getBoolean("natural", true)) }
         viewModelScope.launch(Dispatchers.IO) {
             store.removeUnfinished()
             library.value = store.list()
@@ -145,38 +164,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val lenses = runCatching { Lens.all(manager, maxPixels) }.getOrDefault(emptyList())
             // Start with the main back camera that can move its lens.
             val start = lenses.firstOrNull { !it.front && it.manualFocus } ?: lenses.firstOrNull()
-            bracket.update { it.copy(lenses = lenses, lens = start, range = fullRange(start)) }
+            bracket.update { it.copy(lenses = lenses, lens = start) }
+            camera.settings.update { it.copy(zoom = start?.zoom ?: 1f) }
         }
-        bracket.value.lens?.let { camera.connect(surface, it) }
+        val ui = bracket.value
+        ui.lens?.let { camera.connect(surface, Setup(it, ui.shooting, ui.pixels)) }
     }
 
-    private fun fullRange(lens: Lens?) = FocusRange(lens?.closest?.takeIf { it > 0 } ?: 1f, 0f)
-
-    fun nextLens() {
-        val ui = bracket.value
-        if (ui.lenses.size < 2) return
-        val lens = ui.lenses[(ui.lenses.indexOf(ui.lens) + 1) % ui.lenses.size]
-        camera.settings.update { it.copy(focus = null, iso = null, shutterNs = null, ev = 0) }
-        bracket.update { it.copy(lens = lens, range = fullRange(lens)) }
+    fun setLens(lens: Lens) {
+        if (lens.key == bracket.value.lens?.key || captureJob?.isActive == true) return
+        subject = 0.5f to 0.5f
+        camera.settings.update { it.copy(focus = null, iso = null, shutterNs = null, ev = 0, zoom = lens.zoom) }
+        bracket.update { it.copy(lens = lens, chosenRange = null, lastRange = null) }
         connectCamera()
     }
 
-    fun setNear(dioptres: Float) = bracket.update { it.copy(range = ordered(dioptres, it.range.far)) }
-    fun setFar(dioptres: Float) = bracket.update { it.copy(range = ordered(it.range.near, dioptres)) }
-    private fun ordered(a: Float, b: Float) = FocusRange(max(a, b), minOf(a, b))
-
-    fun setFrames(count: Int?) = bracket.update { it.copy(frames = count) }
-
-    fun cycleTimer() = bracket.update {
-        val next = TIMERS[(TIMERS.indexOf(it.timerSeconds) + 1) % TIMERS.size]
-        prefs.edit { putInt("timer", next) }
-        it.copy(timerSeconds = next)
+    /** Pinch: multiplies the zoom within what the open camera can do. */
+    fun zoomBy(factor: Float) {
+        val range = bracket.value.lens?.zoomRange ?: return
+        camera.settings.update { it.copy(zoom = (it.zoom * factor).coerceIn(range.lower, minOf(range.upper, 20f))) }
     }
 
-    fun cycleSettle() = bracket.update {
-        val next = SETTLE[(SETTLE.indexOf(it.settleMs) + 1) % SETTLE.size]
-        prefs.edit { putInt("settle", next) }
-        it.copy(settleMs = next)
+    fun setShooting(shooting: Shooting) {
+        if (shooting == bracket.value.shooting || captureJob?.isActive == true) return
+        prefs.edit { putInt("shooting", shooting.ordinal) }
+        bracket.update { it.copy(shooting = shooting) }
+        connectCamera()
+    }
+
+    fun setPixels(pixels: Long) {
+        prefs.edit { putLong("pixels", pixels) }
+        bracket.update { it.copy(pixels = pixels) }
+        connectCamera()
+    }
+
+    fun setNatural(natural: Boolean) {
+        prefs.edit { putBoolean("natural", natural) }
+        camera.settings.update { it.copy(natural = natural) }
+    }
+
+    fun cameraReport(): String =
+        Lens.report(getApplication<Application>().getSystemService(CameraManager::class.java), maxPixels)
+
+    fun setNear(dioptres: Float) = bracket.update { it.copy(chosenRange = ordered(dioptres, it.range.far)) }
+    fun setFar(dioptres: Float) = bracket.update { it.copy(chosenRange = ordered(it.range.near, dioptres)) }
+    fun automaticRange() = bracket.update { it.copy(chosenRange = null, lastRange = null) }
+    private fun ordered(a: Float, b: Float) = FocusRange(max(a, b), minOf(a, b))
+
+    fun setFrames(count: Int) = bracket.update {
+        val frames = count.coerceIn(Optics.MIN_FRAMES, Optics.MAX_FRAMES)
+        prefs.edit { putInt("frames", frames) }
+        it.copy(frames = frames)
+    }
+
+    /** Frames that would leave no soft gaps between them. */
+    fun suggestedFrames(ui: BracketUi, zoom: Float): Int? {
+        val lens = ui.lens ?: return null
+        val range = ui.chosenRange ?: ui.lastRange ?: return null
+        return Optics.framesFor(lens, range, zoom / lens.zoom)
+    }
+
+    fun setTimer(seconds: Int) {
+        prefs.edit { putInt("timer", seconds) }
+        bracket.update { it.copy(timerSeconds = seconds) }
+    }
+
+    fun setSettle(ms: Int) {
+        prefs.edit { putInt("settle", ms) }
+        bracket.update { it.copy(settleMs = ms) }
     }
 
     fun toggleGrid() = bracket.update {
@@ -186,6 +241,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun focusAt(x: Float, y: Float) {
         if (captureJob?.isActive == true) return
+        subject = x to y
+        // A new subject needs its own range, unless near and far were set by hand.
+        bracket.update { it.copy(lastRange = null) }
         viewModelScope.launch {
             runCatching { camera.focusAt(x, y) }.onSuccess { found ->
                 if (found != null && bracket.value.lens?.manualFocus == true) camera.settings.update { it.copy(focus = found) }
@@ -193,22 +251,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Sweeps the lens and sets near and far around what it finds. */
+    /** Sweeps the lens and sets near and far around the subject. */
     fun scanRange() {
         if (captureJob?.isActive == true) return
         captureJob = viewModelScope.launch {
-            bracket.update { it.copy(scan = 0f) }
             try {
-                val found = camera.findRange { p -> bracket.update { it.copy(scan = p) } }
-                if (found == null) message.value = "Nothing stood out clearly. Set near and far by hand."
-                else bracket.update { it.copy(range = found) }
+                val found = scan()
+                if (found == null) message.value = NOTHING_IN_FOCUS else bracket.update { it.copy(chosenRange = found) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 report(e)
-            } finally {
-                bracket.update { it.copy(scan = null) }
             }
+        }
+    }
+
+    private suspend fun scan(): FocusRange? {
+        bracket.update { it.copy(scan = 0f) }
+        try {
+            val (x, y) = subject
+            return camera.findRange(x, y) { p -> bracket.update { it.copy(scan = p) } }
+        } finally {
+            bracket.update { it.copy(scan = null) }
         }
     }
 
@@ -220,11 +284,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val ui = bracket.value
         val lens = ui.lens ?: return
         if (!lens.manualFocus) {
-            message.value = "This camera has a fixed lens and cannot focus stack. Try another camera, or import pictures."
+            message.value = "This lens cannot change focus. Try another lens, or shoot with your phone's camera app."
             return
         }
-        val total = ui.frameCount
-        val positions = ui.range.positions(total)
+        val total = ui.frames
         val rotation = if (lens.front) (lens.sensorRotation - deviceRotation + 360) % 360
         else (lens.sensorRotation + deviceRotation) % 360
         captureJob = viewModelScope.launch {
@@ -235,14 +298,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     bracket.update { it.copy(capture = CaptureUi(left, 0, total)) }
                     delay(1000)
                 }
-                bracket.update { it.copy(capture = CaptureUi(0, 0, total)) }
-                camera.bracket(positions, ui.settleMs.toLong(), rotation, { store.frameFile(dir, it) }) { i ->
-                    bracket.update { it.copy(capture = CaptureUi(0, i + 1, total)) }
-                }
+                val range = ui.chosenRange ?: ui.lastRange ?: scan() ?: aroundFocus(lens).also { message.value = NOTHING_IN_FOCUS }
+                bracket.update { it.copy(lastRange = range, capture = CaptureUi(0, 0, total)) }
+                val taken = camera.bracket(
+                    range.positions(total), ui.shooting, ui.settleMs.toLong(), rotation, { store.frameFile(dir, it) },
+                ) { n -> bracket.update { it.copy(capture = CaptureUi(0, n, total)) } }
                 val notes = listOf(
-                    "$total frames",
-                    "${Optics.distance(lens, ui.range.near)} to ${Optics.distance(lens, ui.range.far)}",
-                    lens.label,
+                    "$taken frames", "${Optics.distance(lens, range.near)} to ${Optics.distance(lens, range.far)}", lens.label,
                 ).joinToString(" · ")
                 saved = withContext(Dispatchers.IO) { store.finish(dir, imported = false, notes = notes) }
             } catch (e: CancellationException) {
@@ -257,6 +319,62 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** A modest span around the current focus, for scenes too plain to measure. */
+    private fun aroundFocus(lens: Lens): FocusRange {
+        val here = camera.settings.value.focus ?: camera.readout.value.focus ?: (lens.closest / 2)
+        val reach = lens.closest * 0.12f
+        return FocusRange((here + reach).coerceAtMost(lens.closest), (here - reach).coerceAtLeast(0f))
+    }
+
+    // ------------------------------------------------------------------ the phone's own camera app
+
+    fun showPhoneCamera(show: Boolean) {
+        if (!show) prefs.edit { remove("phoneCameraSince") }
+        bracket.update { it.copy(phoneCamera = if (show) PhoneCameraUi() else null) }
+    }
+
+    /** Remembers the moment, so the photos taken from now on can be collected afterwards. */
+    fun leaveForPhoneCamera() {
+        if (bracket.value.phoneCamera?.waiting != true) {
+            prefs.edit { putLong("phoneCameraSince", System.currentTimeMillis()) }
+        }
+        bracket.update { it.copy(phoneCamera = (it.phoneCamera ?: PhoneCameraUi()).copy(waiting = true)) }
+    }
+
+    fun collectPhonePhotos() {
+        val since = prefs.getLong("phoneCameraSince", 0L)
+        if (since == 0L) return
+        if (System.currentTimeMillis() - since > 3 * 3_600_000L) {
+            prefs.edit { remove("phoneCameraSince") }
+            return
+        }
+        // Android may have closed this app while the camera app was in front.
+        bracket.update { it.copy(phoneCamera = (it.phoneCamera ?: PhoneCameraUi()).copy(waiting = true)) }
+        viewModelScope.launch {
+            // Phones finish processing the last photo a moment after it is taken.
+            var photos = emptyList<Uri>()
+            repeat(6) {
+                val now = runCatching { store.newPhotos(since) }.getOrDefault(emptyList())
+                if (now.size >= 2 && now.size == photos.size) return@repeat
+                photos = now
+                bracket.update { ui -> ui.copy(phoneCamera = ui.phoneCamera?.copy(photos = photos)) }
+                delay(700)
+            }
+        }
+    }
+
+    fun togglePhonePhoto(uri: Uri) = bracket.update { ui ->
+        val phone = ui.phoneCamera ?: return@update ui
+        ui.copy(phoneCamera = phone.copy(excluded = if (uri in phone.excluded) phone.excluded - uri else phone.excluded + uri))
+    }
+
+    fun stackPhonePhotos() {
+        val phone = bracket.value.phoneCamera ?: return
+        prefs.edit { remove("phoneCameraSince") }
+        bracket.update { it.copy(phoneCamera = null) }
+        import(phone.photos.filter { it !in phone.excluded })
+    }
+
     // ------------------------------------------------------------------ import and library
 
     fun import(uris: List<Uri>) {
@@ -268,9 +386,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             bracket.update { it.copy(importing = "Copying 0 of ${uris.size}") }
             try {
-                val stack = store.import(uris) { n -> bracket.update { it.copy(importing = "Copying $n of ${uris.size}") } }
+                val done = store.import(uris) { n -> bracket.update { it.copy(importing = "Copying $n of ${uris.size}") } }
+                if (done.skipped > 0) message.value = "Left out ${done.skipped} pictures of a different size"
                 refreshLibrary()
-                open(stack)
+                open(done.stack)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -361,7 +480,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 update(ui.stack) {
                     it.copy(
                         builtWith = ui.options to ui.excluded, single = null, depth = null,
-                        view = ResultView.Stacked, unaligned = built.unaligned.size,
+                        view = ResultView.Stacked, leftOut = built.leftOut,
                     )
                 }
                 val picture = built.render(result.value?.finish ?: ui.finish)
@@ -463,8 +582,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         camera.disconnect()
     }
 
-    private companion object {
-        const val TAG = "FocusStackPro"
+    companion object {
+        private const val TAG = "FocusStackPro"
+        private const val NOTHING_IN_FOCUS =
+            "Nothing came into focus clearly. Move back a little, add light, or set near and far by hand."
         val TIMERS = listOf(0, 2, 5, 10)
         val SETTLE = listOf(150, 400, 800, 1500)
     }

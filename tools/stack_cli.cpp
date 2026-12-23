@@ -53,7 +53,10 @@ int main(int argc, char** argv) {
     o.radius = atoi(argv[2]);
     o.smoothing = atoi(argv[3]);
     o.align = o.matchExposure = atoi(argv[4]) != 0;
-    const float sharp = float(atof(argv[5]));
+    // One number is sharpness; "light:sharpness:clarity:colour:noise" sets everything.
+    fstack::Finish finish;
+    if (sscanf(argv[5], "%f:%f:%f:%f:%f", &finish.light, &finish.sharpness, &finish.clarity, &finish.colour, &finish.noise) != 5)
+        finish = {0.f, float(atof(argv[5])), 0.f, 0.f, 0.f};
     const int first = 9, n = argc - first;
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::duration d) { return (long)std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
@@ -83,7 +86,7 @@ int main(int argc, char** argv) {
     }
     const auto c = st.crop();
     std::vector<uint8_t> out(size_t(c.w) * c.h * 4);
-    st.render(out.data(), size_t(c.w) * 4, 0, sharp, 0.f);
+    st.render(out.data(), size_t(c.w) * 4, 0, finish);
     save(argv[6], out, c.w, c.h);
     std::vector<uint8_t> dep(size_t(c.w / 2) * (c.h / 2) * 4);
     st.renderDepth(dep.data(), size_t(c.w / 2) * 4, 0);
@@ -92,7 +95,8 @@ int main(int argc, char** argv) {
     fprintf(f, "%d %d %d %d %d\n", st.referenceFrame(), c.x, c.y, c.w, c.h);
     for (auto& h : st.transforms()) { for (double v : h.m) fprintf(f, "%.12g ", v); fprintf(f, "\n"); }
     fclose(f);
-    printf("ref %d crop %d,%d %dx%d of %dx%d | align %ld ms, analyse %ld ms, fuse %ld ms for %d frames\n",
-           st.referenceFrame(), c.x, c.y, c.w, c.h, im.w, im.h, ms(ta), ms(tp[0]), ms(tp[1]), n);
+    for (int i = 0; i < n; ++i) if (!st.isUsed(i)) printf("frame %d left out\n", i);
+    printf("sharpest %d ref %d crop %d,%d %dx%d of %dx%d | align %ld ms, analyse %ld ms, fuse %ld ms for %d frames\n",
+           st.sharpestFrame(), st.referenceFrame(), c.x, c.y, c.w, c.h, im.w, im.h, ms(ta), ms(tp[0]), ms(tp[1]), n);
     return 0;
 }

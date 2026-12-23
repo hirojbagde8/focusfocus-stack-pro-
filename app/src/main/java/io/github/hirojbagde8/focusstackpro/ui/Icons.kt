@@ -20,10 +20,11 @@ object Icons {
     val Grid = line("M4 4h16v16H4zM9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16")
     val Peaking = line("M3 18l6-10 4 6 3-4 5 8z")
     val Loupe = line("M10.5 4a6.5 6.5 0 1 0 0.01 0zM15.5 15.5L20 20M10.5 8v5M8 10.5h5")
-    val Lens = line("M4 12a8 8 0 0 1 14-5.3M18 3v4h-4M20 12a8 8 0 0 1-14 5.3M6 21v-4h4")
     val Import = line("M4 8h12v12H4zM8 8V4h12v12h-4M10 11v6M7 14h6")
     val More = line("M12 5.5v0.01M12 12v0.01M12 18.5v0.01", 3f)
-    val Settle = line("M3 12h3l2-6 4 12 3-9 2 3h4")
+    val Minus = line("M6 12h12")
+    val Plus = line("M6 12h12M12 6v12")
+    val Phone = line("M4 8h3l2-3h6l2 3h3v11H4zM12 10a3.2 3.2 0 1 0 0.01 0z")
     val Scan = line("M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M7 12h10")
     val Layers = line("M12 3l9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5")
 

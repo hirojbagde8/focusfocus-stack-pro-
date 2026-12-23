@@ -1,21 +1,28 @@
 package io.github.hirojbagde8.focusstackpro.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.os.Build
+import android.provider.MediaStore
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,21 +35,28 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
@@ -51,38 +65,49 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hirojbagde8.focusstackpro.AppViewModel
 import io.github.hirojbagde8.focusstackpro.BracketUi
+import io.github.hirojbagde8.focusstackpro.PhoneCameraUi
 import io.github.hirojbagde8.focusstackpro.camera.Lens
 import io.github.hirojbagde8.focusstackpro.camera.Optics
 import io.github.hirojbagde8.focusstackpro.camera.ProSettings
 import io.github.hirojbagde8.focusstackpro.camera.Readout
+import io.github.hirojbagde8.focusstackpro.camera.Shooting
 import io.github.hirojbagde8.focusstackpro.camera.ViewfinderFrame
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 
 private enum class Control(val title: String) {
-    Frames("Frames"), Focus("Focus"), Iso("ISO"), Shutter("Shutter"), White("WB"), Ev("EV")
+    Focus("Focus"), Iso("ISO"), Shutter("Shutter"), White("WB"), Ev("EV")
 }
 
 @Composable
@@ -107,7 +132,7 @@ fun CameraScreen(model: AppViewModel) {
                 style = Type.Body, color = Ink.Muted,
             )
             PillButton("Allow camera", filled = true) { ask.launch(Manifest.permission.CAMERA) }
-            PillButton("Import pictures instead", icon = Icons.Import) { import() }
+            PillButton("Stack existing pictures instead", icon = Icons.Import) { import() }
         }
     }
 }
@@ -117,15 +142,17 @@ private fun LiveCamera(model: AppViewModel, import: () -> Unit) {
     val ui by model.bracket.collectAsStateWithLifecycle()
     val pro by model.camera.settings.collectAsStateWithLifecycle()
     val readout by model.camera.readout.collectAsStateWithLifecycle()
-    val library by model.library.collectAsStateWithLifecycle()
-    var control by rememberSaveable { mutableStateOf(Control.Frames) }
+    var control by rememberSaveable { mutableStateOf<Control?>(null) }
     var loupe by remember { mutableStateOf(false) }
-    val working = ui.capture != null || ui.scan != null
+    var options by remember { mutableStateOf(false) }
+    var choosingFrames by remember { mutableStateOf(false) }
+    val working = ui.capture != null || ui.scan != null || ui.importing != null
     val view = LocalView.current
 
     LifecycleResumeEffect(Unit) {
         view.keepScreenOn = true
         model.onResumed(true)
+        model.collectPhonePhotos()
         onPauseOrDispose {
             view.keepScreenOn = false
             model.onResumed(false)
@@ -133,102 +160,297 @@ private fun LiveCamera(model: AppViewModel, import: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-        TopBar(model, ui, pro, loupe, enabled = !working, onLoupe = { loupe = !loupe })
+        TopBar(model, ui, pro, loupe, enabled = !working, onLoupe = { loupe = !loupe }, onMore = { options = true })
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            val lens = ui.lens
-            val ratio = lens?.let { it.photoSize.height.toFloat() / it.photoSize.width } ?: 0.75f
+            val ratio = ui.lens?.photoSize(ui.pixels)?.let { it.height.toFloat() / it.width } ?: 0.75f
             Viewfinder(model, ui, loupe, Modifier.aspectRatio(ratio, matchHeightConstraintsFirst = false).clipToBounds())
-            CaptureOverlay(ui)
+            Column(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Note(model, ui, pro, readout)
+                if (!working) LensStrip(model, ui, pro)
+            }
+            val countdown = ui.capture?.countdown ?: 0
+            if (countdown > 0) Text("$countdown", style = Type.Huge)
         }
+        Segments(
+            listOf("Handheld", "Tripod", "Phone camera"), ui.shooting.ordinal,
+            Modifier.padding(horizontal = 14.dp).padding(top = 8.dp), enabled = !working,
+        ) { if (it == 2) model.showPhoneCamera(true) else model.setShooting(Shooting.entries[it]) }
         val lens = ui.lens
         if (lens != null) {
             if (lens.manualFocus) {
                 FocusRail(model, ui, lens, pro, readout, !working)
             } else {
                 Text(
-                    "This camera has a fixed lens. Switch camera, or import a bracket taken elsewhere.",
+                    "This lens cannot change focus. Pick another one, or use Phone camera.",
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
                     style = Type.Small, textAlign = TextAlign.Center,
                 )
             }
-            ControlDial(model, control, ui, lens, pro, readout, !working)
-            ControlChips(control, ui, lens, pro, readout) { control = it }
+            control?.let { ControlDial(model, it, lens, pro, readout, !working) }
+            ControlChips(control, lens, pro, readout) { control = if (control == it) null else it }
         }
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Labelled("Import") { IconButton(Icons.Import, "Import pictures", enabled = !working) { import() } }
+        ShutterRow(model, ui, working, import) { choosingFrames = true }
+    }
+    if (options) OptionsPanel(model, ui, pro) { options = false }
+    if (choosingFrames) FramesPanel(model, ui, pro) { choosingFrames = false }
+    ui.phoneCamera?.let { PhoneCameraPanel(model, it, import) }
+}
+
+/** Frame count and shutter side by side: the two things that matter most for every stack. */
+@Composable
+private fun ShutterRow(model: AppViewModel, ui: BracketUi, working: Boolean, import: () -> Unit, onFrames: () -> Unit) {
+    val library by model.library.collectAsStateWithLifecycle()
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Labelled("Import") { IconButton(Icons.Import, "Import pictures", enabled = !working) { import() } }
+        StepButton(Icons.Minus, "One frame fewer", !working) { model.setFrames(model.bracket.value.frames - 1) }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
             ShutterButton(ui) { model.shutter() }
-            Labelled("Library") {
-                val latest = library.firstOrNull()
-                val thumb = rememberThumbnail(latest, 160)
-                if (thumb == null) {
-                    IconButton(Icons.Layers, "Open library", enabled = !working) { model.showLibrary() }
-                } else {
-                    androidx.compose.foundation.Image(
-                        thumb, contentDescription = "Open library",
-                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                        modifier = Modifier
-                            .size(48.dp).clip(RoundedCornerShape(12.dp))
-                            .clickable(enabled = !working, role = Role.Button) { model.showLibrary() },
-                    )
-                }
+            Text(
+                "${ui.frames} frames",
+                Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = !working, role = Role.Button, onClickLabel = "Choose how many frames") { onFrames() }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                style = Type.Value, color = if (working) Ink.Muted else Ink.Accent,
+            )
+        }
+        StepButton(Icons.Plus, "One frame more", !working) { model.setFrames(model.bracket.value.frames + 1) }
+        Labelled("Library") {
+            val thumb = rememberThumbnail(library.firstOrNull(), 160)
+            if (thumb == null) {
+                IconButton(Icons.Layers, "Open library", enabled = !working) { model.showLibrary() }
+            } else {
+                Image(
+                    thumb, contentDescription = "Open library", contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = !working, role = Role.Button) { model.showLibrary() },
+                )
             }
         }
     }
 }
 
 @Composable
+private fun StepButton(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) =
+    IconButton(icon, label, Modifier.clip(CircleShape).background(Ink.Raised), enabled = enabled, onClick = onClick)
+
+@Composable
 private fun Labelled(text: String, content: @Composable () -> Unit) =
-    Column(Modifier.width(64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.width(60.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         content()
         Text(text, style = Type.Small)
     }
 
 @Composable
 private fun TopBar(
-    model: AppViewModel, ui: BracketUi, pro: ProSettings, loupe: Boolean, enabled: Boolean, onLoupe: () -> Unit,
+    model: AppViewModel, ui: BracketUi, pro: ProSettings, loupe: Boolean, enabled: Boolean, onLoupe: () -> Unit, onMore: () -> Unit,
 ) {
     val peaking by model.camera.peaking.collectAsStateWithLifecycle()
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (ui.lens?.torch == true) {
-            IconButton(Icons.Torch, "Light", active = pro.torch, enabled = enabled) {
-                model.camera.settings.update { it.copy(torch = !it.torch) }
+        IconButton(Icons.Torch, "Light", active = pro.torch, enabled = enabled && ui.lens?.torch == true) {
+            model.camera.settings.update { it.copy(torch = !it.torch) }
+        }
+        Box {
+            IconButton(Icons.Timer, "Self-timer", active = ui.timerSeconds > 0, enabled = enabled) {
+                val next = AppViewModel.TIMERS[(AppViewModel.TIMERS.indexOf(ui.timerSeconds) + 1) % AppViewModel.TIMERS.size]
+                model.setTimer(next)
+                model.message.value = if (next == 0) "Timer off" else "Starts $next s after you press the shutter"
             }
-        }
-        IconWithValue(Icons.Timer, "Self-timer", if (ui.timerSeconds > 0) "${ui.timerSeconds}s" else null, enabled) {
-            model.cycleTimer()
-            val next = model.bracket.value.timerSeconds
-            model.message.value = if (next == 0) "Timer off" else "Starts $next s after you press the shutter"
-        }
-        IconWithValue(Icons.Settle, "Pause before each frame", if (ui.settleMs > 150) "${ui.settleMs / 1000f}s" else null, enabled) {
-            model.cycleSettle()
-            model.message.value = "Waits ${model.bracket.value.settleMs / 1000f} s for vibration to fade before each frame"
+            if (ui.timerSeconds > 0) Text("${ui.timerSeconds}s", Modifier.align(Alignment.BottomCenter), style = Type.Small, color = Ink.Accent)
         }
         IconButton(Icons.Peaking, "Focus peaking", active = peaking.enabled) {
             model.camera.peaking.update { it.copy(enabled = !it.enabled) }
         }
         IconButton(Icons.Loupe, "Magnify", active = loupe, onClick = onLoupe)
         IconButton(Icons.Grid, "Grid", active = ui.grid) { model.toggleGrid() }
-        if (ui.lenses.size > 1) IconButton(Icons.Lens, "Switch camera", enabled = enabled) {
-            model.nextLens()
-            model.message.value = model.bracket.value.lens?.label
+        IconButton(Icons.More, "More settings", enabled = enabled, onClick = onMore)
+    }
+}
+
+/** One line of help over the viewfinder: progress first, then whatever would spoil the picture. */
+@Composable
+private fun Note(model: AppViewModel, ui: BracketUi, pro: ProSettings, readout: Readout) {
+    val capture = ui.capture
+    val suggested = model.suggestedFrames(ui, pro.zoom)
+    var action: (() -> Unit)? = null
+    val text = when {
+        ui.importing != null -> ui.importing
+        ui.scan != null -> "Measuring your subject · ${(ui.scan * 100).roundToInt()}%"
+        capture != null -> if (capture.countdown > 0) null else "Hold still · ${capture.taken} of ${capture.total}"
+        ui.shooting == Shooting.Handheld && !pro.manualExposure && !pro.torch && readout.dim ->
+            "Too dim for a clean picture. Add light, or use a tripod."
+        suggested != null && ui.frames < suggested * 0.75f -> {
+            action = { model.setFrames(suggested) }
+            "Soft gaps are likely. Tap for $suggested frames."
+        }
+        else -> null
+    } ?: return
+    val tap = action
+    Text(
+        text,
+        Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black.copy(alpha = 0.7f))
+            .then(if (tap != null) Modifier.clickable(role = Role.Button) { tap() } else Modifier)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        style = Type.Value, color = if (tap != null) Ink.Accent else Ink.Text, textAlign = TextAlign.Center,
+    )
+}
+
+@Composable
+private fun LensStrip(model: AppViewModel, ui: BracketUi, pro: ProSettings) {
+    if (ui.lenses.size < 2 && pro.zoom == ui.lens?.zoom) return
+    Row(
+        Modifier.clip(RoundedCornerShape(24.dp)).background(Color.Black.copy(alpha = 0.55f)).padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        for (lens in ui.lenses) {
+            val on = lens.key == ui.lens?.key
+            val extra = pro.zoom / lens.zoom
+            val base = lens.label.removeSuffix("×").toFloatOrNull()
+            val label = if (on && base != null && abs(extra - 1) > 0.04f) Lens.ratio(base * extra) else lens.label
+            Box(
+                Modifier.widthIn(min = 44.dp).height(40.dp).clip(CircleShape).background(if (on) Ink.Raised else Color.Transparent)
+                    .clickable(role = Role.RadioButton, onClickLabel = "Use the ${lens.equivalent} mm lens") {
+                        if (on) model.camera.settings.update { it.copy(zoom = lens.zoom) } else model.setLens(lens)
+                    }
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text(label, style = Type.Value, color = if (on) Ink.Accent else Ink.Text, maxLines = 1) }
         }
     }
 }
 
+// ---------------------------------------------------------------------- panels
+
 @Composable
-private fun IconWithValue(
-    icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, value: String?, enabled: Boolean, onClick: () -> Unit,
-) = Box {
-    IconButton(icon, label, active = value != null, enabled = enabled, onClick = onClick)
-    if (value != null) Text(value, Modifier.align(Alignment.BottomCenter), style = Type.Small, color = Ink.Accent)
+private fun FramesPanel(model: AppViewModel, ui: BracketUi, pro: ProSettings, onDismiss: () -> Unit) = BottomPanel("How many frames?", onDismiss) {
+    var typed by remember { mutableStateOf("${ui.frames}") }
+    OutlinedTextField(
+        typed, { typed = it.filter(Char::isDigit).take(3) }, Modifier.fillMaxWidth(), textStyle = Type.Title, singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { typed.toIntOrNull()?.let(model::setFrames); onDismiss() }),
+        supportingText = { Text("Any number from ${Optics.MIN_FRAMES} to ${Optics.MAX_FRAMES}", style = Type.Small) },
+    )
+    for (row in listOf(listOf(5, 10, 15, 20), listOf(30, 40, 60, 100))) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (n in row) PillButton("$n", Modifier.weight(1f), filled = n == ui.frames) { model.setFrames(n); onDismiss() }
+        }
+    }
+    val suggested = model.suggestedFrames(ui, pro.zoom)
+    if (suggested != null) {
+        PillButton("$suggested frames cover this range", Modifier.fillMaxWidth(), icon = Icons.Scan) { model.setFrames(suggested); onDismiss() }
+    }
+    Text(
+        "More frames give smoother focus and less noise. Up close, 15 to 30 suits most subjects.",
+        style = Type.Small,
+    )
+    PillButton("Use ${typed.ifEmpty { "${ui.frames}" }} frames", Modifier.fillMaxWidth(), filled = true) {
+        typed.toIntOrNull()?.let(model::setFrames)
+        onDismiss()
+    }
+}
+
+@Composable
+private fun OptionsPanel(model: AppViewModel, ui: BracketUi, pro: ProSettings, onDismiss: () -> Unit) = BottomPanel("Camera settings", onDismiss) {
+    val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
+    Text("Fine detail", style = Type.Body)
+    Segments(listOf("Natural", "Phone's own"), if (pro.natural) 0 else 1) { model.setNatural(it == 0) }
+    Text(
+        if (pro.natural) "Filters noise lightly, so texture stays real. Stacking cleans up the rest."
+        else "Uses the phone's full noise filter and sharpening. In dim light this can smear fine texture.",
+        style = Type.Small,
+    )
+    val sizes = ui.lens?.photoSizes.orEmpty().groupBy { megapixels(it) }.values.map { it.last() }.takeLast(4)
+    if (sizes.size > 1) {
+        val current = ui.lens?.photoSize(ui.pixels)
+        Text("Photo size", style = Type.Body)
+        Segments(sizes.map { "${megapixels(it)} MP" }, sizes.indexOfFirst { current != null && megapixels(it) == megapixels(current) }) {
+            model.setPixels(sizes[it].width.toLong() * sizes[it].height)
+        }
+        Text("The smaller size is usually cleanest. Large sizes need bright light and stack slowly.", style = Type.Small)
+    }
+    Text("Tripod: pause before each frame", style = Type.Body)
+    Segments(AppViewModel.SETTLE.map { "${it / 1000f} s" }, AppViewModel.SETTLE.indexOf(ui.settleMs)) { model.setSettle(AppViewModel.SETTLE[it]) }
+    PillButton("Copy camera report", Modifier.fillMaxWidth()) {
+        clipboard.setPrimaryClip(ClipData.newPlainText("Camera report", model.cameraReport()))
+        model.message.value = "Copied. Paste it in a message to get help with your phone."
+    }
+}
+
+private fun megapixels(size: android.util.Size) = (size.width * size.height / 1_000_000f).roundToInt()
+
+/** Shooting with the phone's own camera app, then stacking what it took. */
+@Composable
+private fun PhoneCameraPanel(model: AppViewModel, phone: PhoneCameraUi, import: () -> Unit) {
+    val context = LocalContext.current
+    val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+    fun openCamera() {
+        model.leaveForPhoneCamera()
+        runCatching { context.startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)) }
+            .onFailure { model.message.value = "Open your camera app from the home screen, then come back here" }
+    }
+    // Without permission the photos can still be picked by hand, so the camera opens either way.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { openCamera() }
+    val chosen = phone.photos.filter { it !in phone.excluded }
+
+    BottomPanel(if (phone.photos.isEmpty()) "Shoot with your phone's camera" else "${phone.photos.size} new photos", { model.showPhoneCamera(false) }) {
+        if (phone.photos.isEmpty()) {
+            Text(
+                if (phone.waiting) "No new photos yet. Take at least two, or pick them yourself."
+                else "Your camera app has every lens and all of the phone's processing. Take the series there and it is stacked here.",
+                style = Type.Body, color = Ink.Muted,
+            )
+            for ((i, step) in listOf(
+                "Choose Macro or Pro, and set focus to manual (MF) if it offers that.",
+                "Focus on the nearest part and take a photo.",
+                "Move focus slightly farther and take the next. Repeat to the far edge, 8 to 20 photos.",
+                "Come back here. Your new photos will be waiting.",
+            ).withIndex()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("${i + 1}", style = Type.Value, color = Ink.Accent)
+                    Text(step, style = Type.Body)
+                }
+            }
+        } else {
+            Text("Tap a photo to leave it out.", style = Type.Small)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(phone.photos, key = { it.toString() }) { uri ->
+                    val out = uri in phone.excluded
+                    val thumb by produceState<ImageBitmap?>(null, uri) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching { context.contentResolver.loadThumbnail(uri, android.util.Size(256, 256), null).asImageBitmap() }.getOrNull()
+                        }
+                    }
+                    Box(
+                        Modifier.size(84.dp).clip(RoundedCornerShape(10.dp)).background(Ink.Raised)
+                            .border(2.dp, if (out) Ink.Danger else Color.Transparent, RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Checkbox) { model.togglePhonePhoto(uri) },
+                    ) {
+                        thumb?.let { Image(it, if (out) "Left out" else "Used", Modifier.fillMaxSize().alpha(if (out) 0.3f else 1f), contentScale = ContentScale.Crop) }
+                    }
+                }
+            }
+            PillButton("Stack ${chosen.size} photos", Modifier.fillMaxWidth(), filled = true, enabled = chosen.size >= 2, icon = Icons.Layers) {
+                model.stackPhonePhotos()
+            }
+        }
+        PillButton(
+            if (phone.waiting) "Take more photos" else "Open phone camera", Modifier.fillMaxWidth(),
+            filled = phone.photos.isEmpty(), icon = Icons.Phone,
+        ) {
+            if (ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED) openCamera() else ask.launch(permission)
+        }
+        PillButton("Pick photos myself", Modifier.fillMaxWidth(), icon = Icons.Import) {
+            model.showPhoneCamera(false)
+            import()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------- viewfinder
@@ -301,6 +523,9 @@ private fun Viewfinder(model: AppViewModel, ui: BracketUi, loupe: Boolean, modif
                         taps++
                         model.focusAt(scene.x, scene.y)
                     }
+                }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, _, change, _ -> if (change != 1f) model.zoomBy(change) }
                 },
         ) {
             if (ui.grid) {
@@ -347,26 +572,6 @@ private fun Histogram(frame: ViewfinderFrame?, modifier: Modifier) {
     }
 }
 
-@Composable
-private fun BoxScope.CaptureOverlay(ui: BracketUi) {
-    val capture = ui.capture
-    val note = when {
-        ui.importing != null -> ui.importing
-        ui.scan != null -> "Finding the nearest and farthest detail"
-        capture != null && capture.countdown == 0 -> "Hold still · ${capture.taken} of ${capture.total}"
-        else -> null
-    }
-    if (capture != null && capture.countdown > 0) Text("${capture.countdown}", Modifier.align(Alignment.Center), style = Type.Huge)
-    if (note != null) {
-        Text(
-            note,
-            Modifier.align(Alignment.BottomCenter).padding(14.dp).clip(RoundedCornerShape(12.dp))
-                .background(Color.Black.copy(alpha = 0.7f)).padding(horizontal = 14.dp, vertical = 8.dp),
-            style = Type.Value,
-        )
-    }
-}
-
 // ---------------------------------------------------------------------- focus range
 
 /**
@@ -386,7 +591,7 @@ private fun FocusRail(
                 .height(36.dp)
                 .semantics {
                     contentDescription = "Focus range from ${Optics.distance(lens, ui.range.near)} " +
-                        "to ${Optics.distance(lens, ui.range.far)}, ${ui.frameCount} frames"
+                        "to ${Optics.distance(lens, ui.range.far)}, ${ui.frames} frames"
                 }
                 .pointerInput(lens, enabled) {
                     if (!enabled) return@pointerInput
@@ -413,12 +618,14 @@ private fun FocusRail(
             val b = x(ui.range.far)
             drawLine(Ink.Line, Offset(0f, mid), Offset(size.width, mid), 2.dp.toPx())
             val tall = 11.dp.toPx()
+            // Faint while the range is still to be measured.
+            val known = ui.chosenRange != null || ui.lastRange != null
             drawRoundRect(
                 Brush.horizontalGradient(Ink.Ramp, startX = a, endX = max(b, a + 1f)),
                 Offset(a, mid - tall / 2), Size(max(b - a, 3.dp.toPx()), tall), CornerRadius(3.dp.toPx()),
-                alpha = if (ui.capture != null) 0.4f else 1f,
+                alpha = if (ui.capture != null) 0.4f else if (known) 1f else 0.3f,
             )
-            val positions = ui.range.positions(ui.frameCount)
+            val positions = if (known) ui.range.positions(ui.frames) else emptyList()
             val taken = ui.capture?.taken ?: 0
             if (positions.size <= 80 || ui.capture != null) {
                 positions.forEachIndexed { i, d ->
@@ -430,7 +637,7 @@ private fun FocusRail(
                     )
                 }
             }
-            for (edge in listOf(a, b)) {
+            if (known) for (edge in listOf(a, b)) {
                 drawRoundRect(
                     Ink.Text, Offset(edge - 2.dp.toPx(), mid - 12.dp.toPx()), Size(4.dp.toPx(), 24.dp.toPx()),
                     CornerRadius(2.dp.toPx()),
@@ -443,16 +650,18 @@ private fun FocusRail(
             Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            RangeButton("Set near", Optics.distance(lens, ui.range.near), Ink.Near, enabled) { model.setNear(here) }
+            val auto = ui.chosenRange == null
+            RangeButton("Set near", if (auto) "Auto" else Optics.distance(lens, ui.range.near), Ink.Near, enabled) { model.setNear(here) }
             Row(
-                Modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = enabled, role = Role.Button) { model.scanRange() }
+                Modifier.clip(RoundedCornerShape(12.dp))
+                    .clickable(enabled = enabled, role = Role.Button) { if (auto) model.scanRange() else model.automaticRange() }
                     .padding(horizontal = 12.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(Icons.Scan, null, Modifier.size(18.dp), tint = Ink.Accent)
-                Text(ui.scan?.let { "${(it * 100).roundToInt()}%" } ?: "Find range", style = Type.Value, color = Ink.Accent)
+                Text(if (auto) "Measure now" else "Back to auto", style = Type.Value, color = Ink.Accent)
             }
-            RangeButton("Set far", Optics.distance(lens, ui.range.far), Color(0xFFD98BCB), enabled) { model.setFar(here) }
+            RangeButton("Set far", if (auto) "Auto" else Optics.distance(lens, ui.range.far), Color(0xFFD98BCB), enabled) { model.setFar(here) }
         }
     }
 }
@@ -474,7 +683,7 @@ private const val FOCUS_STEPS = 300
 
 @Composable
 private fun ControlDial(
-    model: AppViewModel, control: Control, ui: BracketUi, lens: Lens, pro: ProSettings, readout: Readout, enabled: Boolean,
+    model: AppViewModel, control: Control, lens: Lens, pro: ProSettings, readout: Readout, enabled: Boolean,
 ) {
     val isoStops = remember(lens) { Optics.isoStops(lens) }
     val shutterStops = remember(lens) { Optics.shutterStops(lens) }
@@ -486,7 +695,6 @@ private fun ControlDial(
     val auto: Boolean
     val onAuto: () -> Unit
     when (control) {
-        Control.Frames -> { auto = ui.frames == null; onAuto = { model.setFrames(null) } }
         Control.Focus -> { auto = pro.focus == null; onAuto = { set { it.copy(focus = null) } } }
         Control.Iso, Control.Shutter -> { auto = !pro.manualExposure; onAuto = { set { it.copy(iso = null, shutterNs = null) } } }
         Control.White -> { auto = pro.kelvin == null; onAuto = { set { it.copy(kelvin = null) } } }
@@ -503,18 +711,12 @@ private fun ControlDial(
         if (!supported) {
             Text(
                 if (control == Control.Ev && pro.manualExposure) "EV works when ISO and shutter are on Auto"
-                else "This phone does not let apps set ${control.title.lowercase(Locale.US)} on this camera",
+                else "This phone does not let apps set ${control.title.lowercase(Locale.US)} on this lens",
                 dial.padding(horizontal = 20.dp), style = Type.Small, textAlign = TextAlign.Center,
             )
         } else if (!enabled) {
             Spacer(dial)
         } else when (control) {
-            Control.Frames -> Dial(
-                "Number of frames", Optics.MAX_FRAMES - Optics.MIN_FRAMES + 1,
-                (ui.frameCount - Optics.MIN_FRAMES).coerceIn(0, Optics.MAX_FRAMES - Optics.MIN_FRAMES),
-                { "${it + Optics.MIN_FRAMES}" }, 8, dial,
-            ) { model.setFrames(it + Optics.MIN_FRAMES) }
-
             Control.Focus -> Dial(
                 "Focus distance", FOCUS_STEPS + 1,
                 ((1 - (pro.focus ?: readout.focus ?: 0f) / lens.closest) * FOCUS_STEPS).roundToInt().coerceIn(0, FOCUS_STEPS),
@@ -560,11 +762,10 @@ private fun ev(steps: Int, lens: Lens): String {
 
 @Composable
 private fun ControlChips(
-    selected: Control, ui: BracketUi, lens: Lens, pro: ProSettings, readout: Readout, onSelect: (Control) -> Unit,
+    selected: Control?, lens: Lens, pro: ProSettings, readout: Readout, onSelect: (Control) -> Unit,
 ) = Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
     for (control in Control.entries) {
         val value = when (control) {
-            Control.Frames -> "${ui.frameCount}"
             Control.Focus -> if (lens.manualFocus) Optics.distance(lens, pro.focus ?: readout.focus ?: 0f) else "Fixed"
             Control.Iso -> (pro.iso ?: readout.iso)?.toString() ?: "Auto"
             Control.Shutter -> (pro.shutterNs ?: readout.shutterNs)?.let(Optics::shutter) ?: "Auto"
@@ -572,7 +773,6 @@ private fun ControlChips(
             Control.Ev -> ev(pro.ev, lens)
         }
         val manual = when (control) {
-            Control.Frames -> ui.frames != null
             Control.Focus -> pro.focus != null
             Control.Iso, Control.Shutter -> pro.manualExposure
             Control.White -> pro.kelvin != null
@@ -602,11 +802,11 @@ private fun ShutterButton(ui: BracketUi, onClick: () -> Unit) {
     )
     Box(
         Modifier
-            .size(80.dp)
+            .size(76.dp)
             .clip(CircleShape)
             .border(4.dp, if (capture == null) Ink.Text else Ink.Line, CircleShape)
             .clickable(enabled = ui.scan == null && ui.importing == null, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = if (capture == null) "Take ${ui.frameCount} frames" else "Stop" },
+            .semantics { contentDescription = if (capture == null) "Take ${ui.frames} frames" else "Stop" },
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.fillMaxSize()) {
@@ -624,6 +824,6 @@ private fun ShutterButton(ui: BracketUi, onClick: () -> Unit) {
                 )
             }
         }
-        if (capture == null) Text("${ui.frameCount}", style = Type.Title, color = Ink.OnAccent)
+        if (capture == null) Text("${ui.frames}", style = Type.Title, color = Ink.OnAccent)
     }
 }

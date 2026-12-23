@@ -30,7 +30,14 @@ data class StackOptions(
     val align: Boolean = true,
 )
 
-data class Finish(val sharpness: Float = 0.35f, val clarity: Float = 0f)
+/** How the finished picture is developed. All 0..1, except colour from -1 to 1. */
+data class Finish(
+    val light: Float = 0.7f,
+    val sharpness: Float = 0.45f,
+    val clarity: Float = 0.15f,
+    val colour: Float = 0.1f,
+    val noise: Float = 0.3f,
+)
 
 data class StackProgress(val stage: String, val done: Int, val total: Int, val fraction: Float)
 
@@ -43,8 +50,8 @@ class StackEngine private constructor(
     private val frames: List<File>,
     private val sample: Int,
     val rotation: Int,
-    /** Frames that could not be lined up with the one before them. */
-    val unaligned: List<Int>,
+    /** Frames that did not fit the others and were left out. */
+    val leftOut: List<Int>,
 ) {
     private val lock = Mutex()
 
@@ -57,7 +64,9 @@ class StackEngine private constructor(
     suspend fun render(finish: Finish): Bitmap? = locked {
         val (w, h) = sizeForOutput()
         Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
-            NativeStacker.render(handle, it, rotation, finish.sharpness, finish.clarity)
+            NativeStacker.render(
+                handle, it, rotation, finish.light, finish.sharpness, finish.clarity, finish.colour, finish.noise,
+            )
         }
     }
 
@@ -66,9 +75,9 @@ class StackEngine private constructor(
         Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { NativeStacker.renderDepth(handle, it, rotation) }
     }
 
-    /** The middle frame of the bracket on its own, lined up with the result for comparison. */
+    /** The sharpest frame of the bracket on its own, lined up with the result for comparison. */
     suspend fun renderSingle(): Bitmap? = locked {
-        val index = frames.size / 2
+        val index = NativeStacker.sharpestFrame(handle)
         val source = decode(frames[index], sample)
         val (w, h) = sizeForOutput()
         Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
@@ -96,7 +105,7 @@ class StackEngine private constructor(
         fun maxPixels(context: Context): Long {
             val info = ActivityManager.MemoryInfo()
             context.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
-            return (info.totalMem / 10 / BYTES_PER_PIXEL).coerceIn(8_000_000L, 50_000_000L)
+            return (info.totalMem / 10 / BYTES_PER_PIXEL).coerceIn(8_000_000L, 52_000_000L)
         }
 
         suspend fun build(
@@ -146,17 +155,20 @@ class StackEngine private constructor(
                 align = options.align, matchExposure = true,
             )
             return try {
-                val unaligned = mutableListOf<Int>()
                 if (options.align) {
                     var reduce = 1
                     while (max(width, height) / reduce > 2200) reduce *= 2
                     eachFrame(frames, sample * reduce) { i, bitmap ->
                         report("Aligning", i + 1)
-                        if (!NativeStacker.addAlignmentFrame(handle, bitmap)) unaligned += i
+                        NativeStacker.addAlignmentFrame(handle, bitmap)
                         worked += 1f
                     }
                 }
                 NativeStacker.finishAlignment(handle)
+                val leftOut = frames.indices.filter { !NativeStacker.isUsed(handle, it) }
+                check(frames.size - leftOut.size >= 2) {
+                    "These pictures do not show the same subject from the same place, so they cannot be stacked"
+                }
                 for (pass in 0..1) {
                     eachFrame(frames, sample) { i, bitmap ->
                         report(if (pass == 0) "Finding focus" else "Combining", i + 1)
@@ -168,7 +180,7 @@ class StackEngine private constructor(
                     }
                     NativeStacker.finishPass(handle, pass)
                 }
-                StackEngine(handle, frames, sample, rotation, unaligned)
+                StackEngine(handle, frames, sample, rotation, leftOut)
             } catch (t: Throwable) {
                 NativeStacker.destroy(handle)
                 throw t

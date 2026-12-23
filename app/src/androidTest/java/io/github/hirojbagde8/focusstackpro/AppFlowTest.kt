@@ -1,15 +1,23 @@
 package io.github.hirojbagde8.focusstackpro
 
 import android.Manifest
+import android.content.ContentValues
+import android.graphics.BitmapFactory
+import android.provider.MediaStore
 import android.util.Log
+import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
+import io.github.hirojbagde8.focusstackpro.camera.Shooting
 import io.github.hirojbagde8.focusstackpro.stack.StackMethod
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.io.File
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,37 +37,112 @@ class AppFlowTest {
         throw AssertionError("Timed out waiting for $what")
     }
 
+    private fun result(model: AppViewModel) = model.result.value?.takeIf { it.stacked != null && it.progress == null }
+
     @Test
-    fun takeStackAndReview() {
+    fun takeStacks() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var model: AppViewModel
             scenario.onActivity { model = ViewModelProvider(it)[AppViewModel::class.java] }
             waitFor("camera") { model.camera.ready.value && model.camera.frame.value != null }
             Thread.sleep(2500)
+            Log.i("FocusStackTest", model.cameraReport())
             val lens = model.bracket.value.lens!!
-            Log.i("FocusStackTest", "lenses ${model.bracket.value.lenses}")
             Samples.screenshot("1_camera")
 
-            if (lens.manualExposure) {
+            // Handheld: the shutter measures the subject by itself, then takes exactly the frames asked for.
+            scenario.onActivity { model.setShooting(Shooting.Handheld); model.setFrames(12) }
+            waitFor("camera") { model.camera.ready.value && model.camera.frame.value != null }
+            val pressed = System.currentTimeMillis()
+            scenario.onActivity { model.shutter() }
+            waitFor("burst", 60) { model.bracket.value.capture != null }
+            val started = System.currentTimeMillis()
+            waitFor("result screen", 60) { model.screen.value is Screen.Result }
+            Log.i("FocusStackTest", "measured in ${started - pressed} ms, 12 frames in ${System.currentTimeMillis() - started} ms, range ${model.bracket.value.lastRange}")
+            waitFor("stack", 180) { result(model) != null }
+            val burst = model.result.value!!.stack
+            assertEquals(12, burst.frames.size)
+            val upright = ExifInterface(burst.frames[0]).rotationDegrees
+            Log.i("FocusStackTest", "frame ${BitmapFactory.decodeFile(burst.frames[0].path).let { "${it.width}x${it.height}" }} rotation $upright, left out ${model.result.value!!.leftOut}")
+            assertEquals(lens.sensorRotation, upright)
+            Thread.sleep(800)
+            Samples.screenshot("4_handheld_stack")
+
+            // Tripod: near and far set by hand, one careful photo at a time.
+            scenario.onActivity {
+                model.showCamera()
+                model.setShooting(Shooting.Tripod)
+                model.setNear(lens.closest * 0.8f)
+                model.setFar(lens.closest * 0.3f)
+                model.setFrames(6)
+            }
+            waitFor("camera") { model.camera.ready.value && model.camera.frame.value != null }
+            Thread.sleep(1500)
+            Samples.screenshot("2_range")
+            scenario.onActivity { model.shutter() }
+            waitFor("bracket", 120) { (model.bracket.value.capture?.taken ?: 0) >= 3 }
+            Samples.screenshot("3_bracket")
+            waitFor("stack", 180) { result(model) != null }
+            assertEquals(6, model.result.value!!.stack.frames.size)
+        }
+    }
+
+    @Test
+    fun manualControlsAndEveryLens() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: AppViewModel
+            scenario.onActivity { model = ViewModelProvider(it)[AppViewModel::class.java] }
+            waitFor("camera") { model.camera.ready.value && model.camera.frame.value != null }
+            for (lens in model.bracket.value.lenses) {
+                scenario.onActivity { model.setLens(lens) }
+                waitFor("lens ${lens.key}") { model.camera.ready.value && model.camera.frame.value != null }
+                Log.i("FocusStackTest", "lens ${lens.label} ${lens.key} works")
+            }
+            scenario.onActivity { model.setLens(model.bracket.value.lenses.first { !it.front }) }
+            waitFor("camera") { model.camera.ready.value && model.camera.frame.value != null }
+            if (model.bracket.value.lens!!.manualExposure) {
                 model.camera.settings.value = model.camera.settings.value.copy(iso = 200, shutterNs = 10_000_000L, kelvin = 5000)
                 Thread.sleep(1500)
-                Log.i("FocusStackTest", "manual readout ${model.camera.readout.value}")
-                Samples.screenshot("2_manual")
-                model.camera.settings.value = model.camera.settings.value.copy(iso = null, shutterNs = null, kelvin = null)
+                val now = model.camera.readout.value
+                Log.i("FocusStackTest", "manual readout $now")
+                assertEquals(200, now.iso)
             }
-            if (lens.manualFocus) {
-                scenario.onActivity { model.scanRange() }
-                waitFor("range finder") { model.bracket.value.scan == null }
-                Log.i("FocusStackTest", "range ${model.bracket.value.range}")
-                scenario.onActivity { model.setFrames(6); model.shutter() }
-                waitFor("bracket", 120) { (model.bracket.value.capture?.taken ?: 0) >= 3 }
-                Samples.screenshot("3_bracket")
-                waitFor("stack", 180) { model.result.value?.let { it.stacked != null && it.progress == null } == true }
-                assertEquals(6, model.result.value!!.stack.frames.size)
-                Thread.sleep(800)
-                Samples.screenshot("4_captured_stack")
-                scenario.onActivity { model.showCamera() }
+            scenario.onActivity { model.zoomBy(1.5f) }
+            Thread.sleep(800)
+            assertNull(model.camera.error.value)
+        }
+    }
+
+    /** Photos that another camera app leaves behind are found and stacked. */
+    @Test
+    fun stackPhotosFromThePhoneCamera() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: AppViewModel
+            scenario.onActivity { model = ViewModelProvider(it)[AppViewModel::class.java] }
+            waitFor("camera") { model.camera.ready.value }
+            scenario.onActivity { model.showPhoneCamera(true) }
+            Thread.sleep(800)
+            Samples.screenshot("10_phone_camera")
+            scenario.onActivity { model.leaveForPhoneCamera() }
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val dir = File(context.cacheDir, "phone").apply { mkdirs() }
+            for (frame in Samples.pcbFrames { File(dir, "IMG_$it.jpg") }) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "${System.nanoTime()}.jpg")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera")
+                }
+                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+                context.contentResolver.openOutputStream(uri)!!.use { out -> frame.inputStream().use { it.copyTo(out) } }
             }
+            scenario.onActivity { model.collectPhonePhotos() }
+            waitFor("new photos") { model.bracket.value.phoneCamera?.photos?.size == 7 }
+            Thread.sleep(1200)
+            Samples.screenshot("11_phone_photos")
+            scenario.onActivity { model.stackPhonePhotos() }
+            waitFor("stack", 180) { result(model) != null }
+            assertEquals(7, model.result.value!!.stack.frames.size)
+            assertTrue(model.result.value!!.leftOut.isEmpty())
         }
     }
 
