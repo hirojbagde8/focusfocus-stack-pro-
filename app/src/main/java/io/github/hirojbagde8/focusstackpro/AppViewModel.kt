@@ -150,6 +150,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         camera.settings.update { it.copy(natural = prefs.getBoolean("natural", true)) }
         camera.peaking.update { it.copy(zebra = prefs.getBoolean("zebra", false)) }
+        viewModelScope.launch { message.collect { if (it != null) Log.i(TAG, "Told the user: $it") } }
         viewModelScope.launch(Dispatchers.IO) {
             store.removeUnfinished()
             library.value = store.list()

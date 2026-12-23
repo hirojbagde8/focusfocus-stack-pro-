@@ -11,6 +11,9 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
 import io.github.hirojbagde8.focusstackpro.camera.Shooting
 import io.github.hirojbagde8.focusstackpro.edit.Edit
 import io.github.hirojbagde8.focusstackpro.edit.Editor
@@ -45,6 +48,75 @@ class AppFlowTest {
         throw AssertionError("Timed out waiting for $what")
     }
 
+    private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+
+    private fun tap(label: String, byText: Boolean = false) {
+        val found = device.wait(Until.findObject(if (byText) By.text(label) else By.desc(label)), 8000)
+        assertNotNull("$label is on screen", found)
+        found.click()
+        Thread.sleep(500)
+    }
+
+    /** Fingers on the glass: the spot touched on screen must be the spot that changes in the picture. */
+    private fun touchPicture(scenario: ActivityScenario<MainActivity>, editor: Editor) {
+        scenario.onActivity { editor.change("plain") { Edit() }; editor.show(Panel.Light) }
+        tap("Retouch", byText = true)
+        val stage = device.findObject(By.desc("Picture being edited")).visibleBounds
+        val scale = minOf(stage.width().toFloat() / editor.width, stage.height().toFloat() / editor.height)
+        fun x(share: Float) = (stage.exactCenterX() + (share - 0.5f) * editor.width * scale).toInt()
+        fun y(share: Float) = (stage.exactCenterY() + (share - 0.5f) * editor.height * scale).toInt()
+
+        device.click(x(0.7f), y(0.6f))
+        waitFor("spot under the finger") { editor.state.value.edit.spots.size == 1 }
+        val spot = editor.state.value.edit.spots[0]
+        assertEquals(0.7f, spot.x, 0.01f)
+        assertEquals(0.6f, spot.y, 0.01f)
+        device.click(x(0.5f), stage.top + 8)  // the black border is not part of the picture
+        Thread.sleep(600)
+        assertEquals(1, editor.state.value.edit.spots.size)
+
+        tap("Repair from a frame", byText = true)
+        scenario.onActivity { editor.chooseRepairFrame(editor.repairFrames.last()) }
+        waitFor("repair frame") { editor.state.value.repairFrame != null && editor.state.value.busy == null }
+        val before = editor.original
+        device.swipe(x(0.3f), y(0.4f), x(0.5f), y(0.4f), 30)
+        waitFor("repair by finger") { editor.state.value.repairs == 1 && editor.state.value.busy == null }
+        val after = editor.original
+        fun changed(cx: Float, cy: Float): Int {
+            var n = 0
+            for (dy in -6..6) for (dx in -6..6) {
+                val px = (cx * before.width).toInt() + dx
+                val py = (cy * before.height).toInt() + dy
+                if (before.getPixel(px, py) != after.getPixel(px, py)) n++
+            }
+            return n
+        }
+        assertTrue("changed under the stroke", changed(0.4f, 0.4f) > 100)
+        assertEquals("untouched elsewhere", 0, changed(0.4f, 0.7f) + changed(0.8f, 0.4f))
+        scenario.onActivity { editor.undoRepair() }
+        waitFor("repair undone") { editor.state.value.repairs == 0 && editor.state.value.busy == null }
+
+        tap("Crop", byText = true)
+        Thread.sleep(400)
+        val margin = 22 * InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
+        val shown = minOf((stage.width() - 2 * margin) / editor.width, (stage.height() - 2 * margin) / editor.height)
+        val left = (stage.exactCenterX() - editor.width * shown / 2).toInt()
+        val top = (stage.exactCenterY() - editor.height * shown / 2).toInt()
+        device.swipe(left, top, left + (editor.width * shown * 0.25f).toInt(), top + (editor.height * shown * 0.2f).toInt(), 30)
+        Thread.sleep(500)
+        val frame = editor.state.value.edit.frame
+        assertEquals(0.25f, frame.left, 0.03f)
+        assertEquals(0.20f, frame.top, 0.03f)
+        assertEquals(1f, frame.right, 0.001f)
+        tap("Mirror")
+        tap("Turn a quarter")
+        assertTrue(editor.state.value.edit.frame.mirrored && editor.state.value.edit.frame.quarterTurns == 1)
+        tap("Undo")
+        tap("Undo")
+        assertEquals(frame, editor.state.value.edit.frame)
+        scenario.onActivity { editor.change("plain") { Edit() } }
+    }
+
     /** Every kind of edit on a real stack, then saving, reopening and removing it again. */
     private fun editPicture(scenario: ActivityScenario<MainActivity>, model: AppViewModel) {
         fun open(): Editor {
@@ -59,7 +131,9 @@ class AppFlowTest {
         assertEquals(Edit.SLOTS, NativeEditor.adjustmentCount())
         waitFor("looks") { editor.state.value.looks.size == Look.entries.size + 1 }
         settled(editor)
-        scenario.onActivity { editor.automatic() }
+        touchPicture(scenario, editor)
+        scenario.onActivity { editor.show(Panel.Light) }
+        tap("Auto", byText = true)
         waitFor("auto") { !editor.state.value.edit.isNeutral }
         Thread.sleep(1000)
         Samples.screenshot("20_edit_light")
@@ -129,13 +203,31 @@ class AppFlowTest {
             Log.i("FocusStackTest", model.cameraReport())
             val lens = model.bracket.value.lens!!
             Samples.screenshot("1_camera")
+            tap("Magnify")
+            tap("Grid and level")
+            assertNotNull("magnifier inset", device.wait(Until.findObject(By.desc("Magnifier. Drag to look around.")), 5000))
+            Thread.sleep(700)
+            Samples.screenshot("13_loupe_level")
+            tap("Magnify")
+            tap("Grid and level")
+            tap("More settings")
+            Thread.sleep(500)
+            Samples.screenshot("14_options")
+            device.pressBack()
+            Thread.sleep(500)
 
             // Handheld: the shutter measures the subject by itself, then takes exactly the frames asked for.
             scenario.onActivity { model.setShooting(Shooting.Handheld); model.setFrames(12) }
             waitFor("camera") { model.camera.ready.value && model.camera.frame.value != null }
             val pressed = System.currentTimeMillis()
             scenario.onActivity { model.shutter() }
-            waitFor("burst", 60) { model.bracket.value.capture != null }
+            waitFor("burst", 60) {
+                // The emulated camera never blurs, so now and then it looks as if the subject were too close.
+                if (model.message.value?.startsWith("Too close") == true && model.bracket.value.scan == null && model.bracket.value.capture == null) {
+                    scenario.onActivity { model.message.value = null; model.shutter() }
+                }
+                model.bracket.value.capture != null
+            }
             val started = System.currentTimeMillis()
             waitFor("result screen", 60) { model.screen.value is Screen.Result }
             Log.i("FocusStackTest", "measured in ${started - pressed} ms, 12 frames in ${System.currentTimeMillis() - started} ms, range ${model.bracket.value.lastRange}")

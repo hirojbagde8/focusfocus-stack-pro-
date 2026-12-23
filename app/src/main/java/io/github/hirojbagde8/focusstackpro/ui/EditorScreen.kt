@@ -101,7 +101,12 @@ fun EditorScreen(model: AppViewModel) {
     var brush by remember { mutableFloatStateOf(0.03f) }
     val saving = result?.saving == true
     val start = remember(editor) { ui.edit }
-    val leave = { if (ui.edit == start) model.closeEditor(keep = false) else leaving = true }
+    // Repairs belong to the stack itself, so they are always kept and any saved edit is made again on top of them.
+    val drop = {
+        if (ui.repairs > 0) editor.change("discard") { start }
+        model.closeEditor(keep = ui.repairs > 0)
+    }
+    val leave = { if (ui.edit == start) drop() else leaving = true }
     BackHandler { leave() }
 
     val touch = when (ui.panel) {
@@ -148,11 +153,11 @@ fun EditorScreen(model: AppViewModel) {
                     Panel.Retouch -> Retouch(editor, ui, fromFrame, brush, { fromFrame = it }, { brush = it })
                 }
             }
-            LazyRow(Modifier.fillMaxWidth().padding(bottom = 6.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                items(Panel.entries) { panel ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(bottom = 6.dp)) {
+                Panel.entries.forEach { panel ->
                     val on = panel == ui.panel
                     Column(
-                        Modifier.width(76.dp).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Tab) { editor.show(panel) }.padding(vertical = 8.dp),
+                        Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(role = Role.Tab) { editor.show(panel) }.padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(panel.icon, null, Modifier.size(24.dp), tint = if (on) Ink.Accent else Ink.Muted)
@@ -165,7 +170,7 @@ fun EditorScreen(model: AppViewModel) {
     if (leaving) {
         BottomPanel("Leave without your changes?", { leaving = false }) {
             PillButton("Keep changes", Modifier.fillMaxWidth(), filled = true) { leaving = false; model.closeEditor(keep = true) }
-            PillButton("Discard changes", Modifier.fillMaxWidth()) { leaving = false; model.closeEditor(keep = false) }
+            PillButton("Discard changes", Modifier.fillMaxWidth()) { leaving = false; drop() }
         }
     }
 }
@@ -421,15 +426,22 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawCrop(f: Frame, 
 // ---------------------------------------------------------------------- panels
 
 @Composable
-private fun Chip(title: String, value: String, on: Boolean, changed: Boolean, onReset: () -> Unit, onClick: () -> Unit) = Column(
-    Modifier.width(84.dp).clip(RoundedCornerShape(12.dp)).background(if (on) Ink.Raised else Color.Transparent)
-        .pointerInput(onClick, onReset) { detectTapGestures(onDoubleTap = { onReset() }, onTap = { onClick() }) }
-        .semantics { contentDescription = "$title $value" }
-        .padding(vertical = 10.dp),
-    horizontalAlignment = Alignment.CenterHorizontally,
-) {
-    Text(title, style = Type.Small, color = if (on) Ink.Text else Ink.Muted, maxLines = 1, softWrap = false)
-    Text(value, style = Type.Value, color = if (changed) Ink.Accent else Ink.Text)
+private fun Chip(title: String, value: String, on: Boolean, changed: Boolean, onReset: () -> Unit, onClick: () -> Unit) {
+    var last by remember { mutableLongStateOf(0L) }
+    Column(
+        Modifier.width(84.dp).clip(RoundedCornerShape(12.dp)).background(if (on) Ink.Raised else Color.Transparent)
+            .clickable(role = Role.RadioButton) {  // a second tap right after the first sets the value back
+                val time = System.currentTimeMillis()
+                if (on && time - last < 350) onReset() else onClick()
+                last = time
+            }
+            .semantics { contentDescription = "$title $value" }
+            .padding(vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(title, style = Type.Small, color = if (on) Ink.Text else Ink.Muted, maxLines = 1, softWrap = false)
+        Text(value, style = Type.Value, color = if (changed) Ink.Accent else Ink.Text)
+    }
 }
 
 private fun signed(v: Int, from: Int = -100) = if (from < 0 && v > 0) "+$v" else "$v"

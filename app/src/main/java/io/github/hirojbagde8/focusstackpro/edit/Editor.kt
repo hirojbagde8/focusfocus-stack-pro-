@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class Panel(val title: String) {
-    Looks("Looks"), Light("Light"), Colour("Colour"), Detail("Detail"), Background("Background"), Crop("Crop"), Retouch("Retouch")
+    Looks("Looks"), Light("Light"), Colour("Colour"), Detail("Detail"), Background("Backdrop"), Crop("Crop"), Retouch("Retouch")
 }
 
 /** A rendered picture. A new wrapper each time tells the screen to redraw, even when the pixels are reused. */

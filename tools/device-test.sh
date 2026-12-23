@@ -29,17 +29,25 @@ for round in 1 2 3 4 5; do
   sleep 7
   adb shell input keyevent KEYCODE_VOLUME_DOWN
   found=
+  pressed=
   for _ in $(seq 40); do
     sleep 3
+    # The emulated camera never blurs, so the app can take the subject for too close. It then asks to press again.
+    if [ -z "$pressed" ] && adb logcat -d | grep -q "Told the user: Too close"; then
+      echo "Round $round: the app said the subject is too close, pressing again"
+      pressed=1
+      adb shell input keyevent KEYCODE_VOLUME_DOWN
+    fi
     if adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 && adb shell cat /sdcard/ui.xml | grep -q "Restack"; then found=1; break; fi
   done
   adb exec-out screencap -p > test-output/release_build.png
   if [ -z "$found" ] || [ -n "$(adb logcat -b crash -d | grep "$PKG")" ]; then
     adb logcat -b crash -d | tail -80
-    adb logcat -d | grep -E "FocusStackPro|CameraController|focusstackpro.*(died|killed|crash)" | tail -30
+    adb logcat -d | grep -E "AppViewModel|FocusStackPro|CameraController|focusstackpro.*(died|killed|crash)" | tail -30
     echo "The release build failed in round $round"
     exit 1
   fi
   echo "Release build finished stack $round"
+  adb logcat -b all -c
   adb shell am force-stop "$PKG"
 done
