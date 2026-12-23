@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,8 +80,14 @@ fun LibraryScreen(model: AppViewModel) {
                             }
                         }
                         Text(stack.title, Modifier.padding(horizontal = 4.dp).padding(top = 6.dp), style = Type.Value, maxLines = 1)
+                        val details = remember(stack) {
+                            listOfNotNull(
+                                "${stack.frames.size} frames", "${stack.megabytes} MB",
+                                "not stacked".takeIf { !stack.result.exists() },
+                            ).joinToString(" · ")
+                        }
                         Text(
-                            if (stack.result.exists()) "${stack.frames.size} frames" else "${stack.frames.size} frames, not stacked",
+                            details,
                             Modifier.padding(horizontal = 4.dp).padding(bottom = 6.dp), style = Type.Small,
                         )
                     }

@@ -61,6 +61,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -180,7 +181,8 @@ private fun Working(progress: StackProgress, onCancel: () -> Unit) = Column(
 
 @Composable
 private fun Panel(model: AppViewModel, ui: ResultUi, stacking: Boolean) = Column(
-    Modifier.fillMaxWidth().background(Ink.Panel).heightIn(max = 340.dp),
+    Modifier.fillMaxWidth().background(Ink.Panel)
+        .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.46f).dp),
 ) {
     Column(
         Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),

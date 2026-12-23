@@ -26,6 +26,7 @@ data class Stack(
 ) {
     val id: String get() = dir.name
     val result: File get() = File(dir, "result.jpg")
+    val megabytes: Long get() = dir.listFiles().orEmpty().sumOf { it.length() } / 1_000_000
     val title: String get() = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(Date(createdAt))
 }
 

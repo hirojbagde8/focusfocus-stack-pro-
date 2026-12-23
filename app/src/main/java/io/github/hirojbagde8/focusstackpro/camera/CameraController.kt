@@ -48,7 +48,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Everything the person can set by hand. A null value means automatic. */
@@ -509,7 +508,8 @@ class CameraController(context: Context) {
             }
         }, handler)
         val limit = 12_000L + 2 * (exposure?.shutterNs ?: 0L) / 1_000_000L
-        return withTimeout(limit) { photo.await() }
+        return withTimeoutOrNull(limit) { photo.await() }
+            ?: throw IllegalStateException("The camera took too long to deliver a photo. Try again.")
     }
 
     /** Runs work that needs the camera to itself, then restores live view. */

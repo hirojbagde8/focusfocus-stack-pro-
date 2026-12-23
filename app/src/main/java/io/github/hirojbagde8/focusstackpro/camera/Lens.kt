@@ -76,7 +76,8 @@ data class Lens(
                 return fitting.filter { abs(it.aspect() - photo.aspect()) < 0.03f }.maxByOrNull { it.pixels() }
                     ?: fitting.minByOrNull { abs(it.aspect() - photo.aspect()) }
             }
-            val preview = pick(map.getOutputSizes(SurfaceTexture::class.java), 1920, 1440) ?: return null
+            // 1080 lines is the largest live view every camera guarantees next to a full-size photo stream.
+            val preview = pick(map.getOutputSizes(SurfaceTexture::class.java), 1920, 1080) ?: return null
             val analysis = pick(map.getOutputSizes(ImageFormat.YUV_420_888), 1024, 768) ?: return null
 
             val focal = c.get(C.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.5f
