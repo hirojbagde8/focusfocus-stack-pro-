@@ -566,7 +566,7 @@ class CameraController(context: Context) {
             }
             repeat(s, build(s, CameraDevice.TEMPLATE_PREVIEW, exposure, positions.last(), lock = true))
             withTimeoutOrNull(1500L + 90L * travel * positions.size) {
-                while (order.size < positions.size || order.keys.count { it in measured } < positions.size) delay(20)
+                while (order.size < positions.size || order.keys.count { measured.containsKey(it) } < positions.size) delay(20)
             }
         } finally {
             onAnalysis = null
