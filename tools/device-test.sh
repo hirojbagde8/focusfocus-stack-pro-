@@ -18,7 +18,7 @@ grep -q "^OK (" test-output/result.txt || exit 1
 # The release build is shrunk, so check that exact file too: open it and take a bracket with the volume key.
 adb uninstall "$PKG.test"; adb uninstall "$PKG"
 adb install -g "$DIR/FocusStackPro.apk" || exit 1
-adb logcat -c
+adb logcat -b all -c
 adb shell am start -W -n "$PKG/.MainActivity"
 sleep 8
 adb shell input keyevent KEYCODE_VOLUME_DOWN
@@ -28,7 +28,8 @@ for _ in $(seq 60); do
 done
 adb exec-out screencap -p > test-output/release_build.png
 adb logcat -d > test-output/logcat-release.txt
-grep -E "FATAL|AndroidRuntime: |FocusStackPro|CameraController" test-output/logcat-release.txt | tail -30
+adb logcat -b crash -d | tail -60
+grep -E "FocusStackPro|CameraController|focusstackpro.*(died|killed|crash)" test-output/logcat-release.txt | tail -30
 if [ -z "${found:-}" ]; then echo "The release build did not finish a stack"; exit 1; fi
 if grep -q "FATAL EXCEPTION" test-output/logcat-release.txt; then exit 1; fi
 echo "Release build finished a stack"
