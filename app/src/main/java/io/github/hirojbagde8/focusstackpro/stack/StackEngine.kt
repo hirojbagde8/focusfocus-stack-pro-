@@ -9,6 +9,7 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import kotlin.math.max
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
@@ -103,7 +104,24 @@ class StackEngine private constructor(
             options: StackOptions,
             maxPixels: Long,
             onProgress: (StackProgress) -> Unit,
-        ): StackEngine = withContext(Dispatchers.Default) {
+        ): StackEngine {
+            var built: StackEngine? = null
+            try {
+                withContext(Dispatchers.Default) { built = stack(frames, options, maxPixels, onProgress) }
+                return checkNotNull(built)
+            } catch (t: Throwable) {
+                // Cancelled at the last moment: nobody will receive the engine, so free its memory here.
+                withContext(NonCancellable) { built?.close() }
+                throw t
+            }
+        }
+
+        private suspend fun stack(
+            frames: List<File>,
+            options: StackOptions,
+            maxPixels: Long,
+            onProgress: (StackProgress) -> Unit,
+        ): StackEngine {
             require(frames.size >= 2) { "Pick at least two frames to stack" }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(frames[0].path, bounds)
@@ -127,7 +145,7 @@ class StackEngine private constructor(
                 n, width, height, options.method.ordinal, options.radius, options.smoothing,
                 align = options.align, matchExposure = true,
             )
-            try {
+            return try {
                 val unaligned = mutableListOf<Int>()
                 if (options.align) {
                     var reduce = 1

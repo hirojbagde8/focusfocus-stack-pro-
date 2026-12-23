@@ -159,7 +159,8 @@ class CameraController(context: Context) {
             runCatching { it.capture.close() }
             runCatching { it.device.close() }
             it.photo.close()
-            it.analysis.close()
+            // Closing the reader frees the memory behind its images, so let a running analysis finish.
+            synchronized(analysisLock) { it.analysis.close() }
             it.preview.release()
         }
         session = null
@@ -225,7 +226,7 @@ class CameraController(context: Context) {
             session = Session(lens, device, capture, preview, analysis, photo)
         } catch (t: Throwable) {
             device.close()
-            analysis.close()
+            synchronized(analysisLock) { analysis.close() }
             photo.close()
             preview.release()
             throw t
@@ -349,14 +350,15 @@ class CameraController(context: Context) {
 
     private val overlays = arrayOfNulls<Bitmap>(3)
     private var overlayIndex = 0
+    private val analysisLock = Any()
 
-    private fun analyse(reader: ImageReader, lens: Lens) {
+    private fun analyse(reader: ImageReader, lens: Lens) = synchronized(analysisLock) {
         val image = try {
             reader.acquireLatestImage()
         } catch (_: IllegalStateException) {
             null
-        } ?: return
-        image.use {
+        }
+        image?.use {
             val rotation = lens.sensorRotation
             val w = if (rotation % 180 == 0) image.width else image.height
             val h = if (rotation % 180 == 0) image.height else image.width

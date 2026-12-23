@@ -63,6 +63,23 @@ class AppFlowTest {
         }
     }
 
+    /** Leaving the camera while live frames are still being analysed must not bring the app down. */
+    @Test
+    fun cameraSurvivesQuickSwitching() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: AppViewModel
+            scenario.onActivity { model = ViewModelProvider(it)[AppViewModel::class.java] }
+            repeat(40) { round ->
+                waitFor("camera, round $round") { model.camera.ready.value && model.camera.frame.value != null }
+                Thread.sleep((round * 7L) % 60)
+                scenario.onActivity { model.showLibrary() }
+                Thread.sleep((round * 13L) % 90)
+                scenario.onActivity { model.showCamera() }
+            }
+            Log.i("FocusStackTest", "switched the camera 40 times")
+        }
+    }
+
     @Test
     fun stackRealPictures() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
